@@ -1,0 +1,306 @@
+{
+  "brand": {
+    "businessName": "رهيب برجر",
+    "businessNameEn": "Raheeb Burger",
+    "country": "EG",
+    "currency": "EGP",
+    "language": "ar",
+    "serviceModel": "hybrid",
+    "billingType": "prepaid",
+    "kotPrintingEnabled": true
+  },
+  "categories": [
+    {
+      "slug": "fried-chicken",
+      "name": "فرايد تشيكن",
+      "description": "Fried Chicken",
+      "color": "orange",
+      "sortOrder": 1
+    },
+    {
+      "slug": "beef-burger",
+      "name": "برجر لحم",
+      "description": "Beef Burger",
+      "color": "amber",
+      "sortOrder": 2
+    },
+    {
+      "slug": "syrian-wraps",
+      "name": "السوري الملفوف",
+      "description": "Syrian Wraps",
+      "color": "yellow",
+      "sortOrder": 3
+    },
+    {
+      "slug": "rizo-and-fries",
+      "name": "الريزو والفرايز",
+      "description": "Rizo & Fries",
+      "color": "green",
+      "sortOrder": 4
+    },
+    {
+      "slug": "hawawshi",
+      "name": "الحواوشي",
+      "description": "Hawawshi",
+      "color": "rose",
+      "sortOrder": 5
+    },
+    {
+      "slug": "addons",
+      "name": "الإضافات",
+      "description": "Add-ons & Extras",
+      "color": "cyan",
+      "sortOrder": 6
+    }
+  ],
+  "products": [
+    {
+      "sku": "RH-FC-01",
+      "categorySlug": "fried-chicken",
+      "name": "تشكن رهيب",
+      "description": "دجاج مقرمش عملاق، صوص رهيب السري، جبنة",
+      "price": 110,
+      "tags": ["popular"],
+      "sortOrder": 1,
+      "variants": [
+        { "sku": "RH-FC-01-S", "name": "سنجل", "price": 110, "sortOrder": 0 },
+        { "sku": "RH-FC-01-D", "name": "دبل", "price": 165, "sortOrder": 1 }
+      ]
+    },
+    {
+      "sku": "RH-FC-02",
+      "categorySlug": "fried-chicken",
+      "name": "تشكن كلاسيك",
+      "description": "صدور دجاج مقرمشة، خس، مايونيز",
+      "price": 90,
+      "tags": [],
+      "sortOrder": 2,
+      "variants": [
+        { "sku": "RH-FC-02-S", "name": "سنجل", "price": 90, "sortOrder": 0 },
+        { "sku": "RH-FC-02-D", "name": "دبل", "price": 140, "sortOrder": 1 }
+      ]
+    },
+    {
+      "sku": "RH-FC-03",
+      "categorySlug": "fried-chicken",
+      "name": "تشكن رانش",
+      "description": "دجاج مقرمش، صوص رانش، خس، جبنة",
+      "price": 100,
+      "tags": [],
+      "sortOrder": 3,
+      "variants": [
+        { "sku": "RH-FC-03-S", "name": "سنجل", "price": 100, "sortOrder": 0 },
+        { "sku": "RH-FC-03-D", "name": "دبل", "price": 155, "sortOrder": 1 }
+      ]
+    },
+    {
+      "sku": "RH-FC-04",
+      "categorySlug": "fried-chicken",
+      "name": "تشكن فاير هلابينو",
+      "description": "قطع هلابينو، صوص حار، جبنة ذائبة",
+      "price": 100,
+      "tags": [],
+      "sortOrder": 4,
+      "variants": [
+        { "sku": "RH-FC-04-S", "name": "سنجل", "price": 100, "sortOrder": 0 },
+        { "sku": "RH-FC-04-D", "name": "دبل", "price": 155, "sortOrder": 1 }
+      ]
+    },
+    {
+      "sku": "RH-FC-05",
+      "categorySlug": "fried-chicken",
+      "name": "تشكن باربيكيو",
+      "description": "دجاج مقرمش بصوص الباربيكيو المدخن",
+      "price": 100,
+      "tags": [],
+      "sortOrder": 5,
+      "variants": [
+        { "sku": "RH-FC-05-S", "name": "سنجل", "price": 100, "sortOrder": 0 },
+        { "sku": "RH-FC-05-D", "name": "دبل", "price": 155, "sortOrder": 1 }
+      ]
+    },
+    {
+      "sku": "RH-FC-06",
+      "categorySlug": "fried-chicken",
+      "name": "تشكن تكساس",
+      "description": "صوص تكساس المميز، خيار مخلل، خس",
+      "price": 100,
+      "tags": [],
+      "sortOrder": 6,
+      "variants": [
+        { "sku": "RH-FC-06-S", "name": "سنجل", "price": 100, "sortOrder": 0 },
+        { "sku": "RH-FC-06-D", "name": "دبل", "price": 155, "sortOrder": 1 }
+      ]
+    },
+    {
+      "sku": "RH-FC-07",
+      "categorySlug": "fried-chicken",
+      "name": "بيف أند تشيكن",
+      "description": "مكس برجر لحم ودجاج مقرمش مع الجبنة",
+      "price": 165,
+      "tags": [],
+      "sortOrder": 7,
+      "variants": [
+        { "sku": "RH-FC-07-D", "name": "دبل", "price": 165, "sortOrder": 0 }
+      ]
+    },
+    {
+      "sku": "RH-BB-01",
+      "categorySlug": "beef-burger",
+      "name": "رهيب برجر (سبيشيال)",
+      "description": "خلطة رهيب الخاصة، دبل تشيز، صوص سري",
+      "price": 110,
+      "tags": ["popular"],
+      "sortOrder": 1,
+      "variants": [
+        { "sku": "RH-BB-01-S", "name": "سنجل", "price": 110, "sortOrder": 0 },
+        { "sku": "RH-BB-01-D", "name": "دبل", "price": 165, "sortOrder": 1 }
+      ]
+    },
+    {
+      "sku": "RH-BB-02",
+      "categorySlug": "beef-burger",
+      "name": "تشيز برجر",
+      "description": "شريحة لحم، جبنة شيدر، خس، طماطم، صوص",
+      "price": 100,
+      "tags": [],
+      "sortOrder": 2,
+      "variants": [
+        { "sku": "RH-BB-02-S", "name": "سنجل", "price": 100, "sortOrder": 0 },
+        { "sku": "RH-BB-02-D", "name": "دبل", "price": 155, "sortOrder": 1 }
+      ]
+    },
+    {
+      "sku": "RH-BB-03",
+      "categorySlug": "beef-burger",
+      "name": "كلاسيك برجر",
+      "description": "برجر مشوي، خس، خيار مخلل، صوص كلاسيك",
+      "price": 100,
+      "tags": [],
+      "sortOrder": 3,
+      "variants": [
+        { "sku": "RH-BB-03-S", "name": "سنجل", "price": 100, "sortOrder": 0 },
+        { "sku": "RH-BB-03-D", "name": "دبل", "price": 155, "sortOrder": 1 }
+      ]
+    },
+    {
+      "sku": "RH-BB-04",
+      "categorySlug": "beef-burger",
+      "name": "سموكي برجر",
+      "description": "صوص باربيكيو مدخن، بصل مكرمل، شيدر",
+      "price": 100,
+      "tags": [],
+      "sortOrder": 4,
+      "variants": [
+        { "sku": "RH-BB-04-S", "name": "سنجل", "price": 100, "sortOrder": 0 },
+        { "sku": "RH-BB-04-D", "name": "دبل", "price": 155, "sortOrder": 1 }
+      ]
+    },
+    {
+      "sku": "RH-BB-05",
+      "categorySlug": "beef-burger",
+      "name": "مشروم برجر",
+      "description": "مشروم سوتيه غني، صوص مشروم كريمي، جبنة",
+      "price": 105,
+      "tags": [],
+      "sortOrder": 5,
+      "variants": [
+        { "sku": "RH-BB-05-S", "name": "سنجل", "price": 105, "sortOrder": 0 },
+        { "sku": "RH-BB-05-D", "name": "دبل", "price": 160, "sortOrder": 1 }
+      ]
+    },
+    {
+      "sku": "RH-BB-06",
+      "categorySlug": "beef-burger",
+      "name": "فاير هلابينو برجر",
+      "description": "هلابينو حار، صوص سبايسي، شيدر",
+      "price": 100,
+      "tags": [],
+      "sortOrder": 6,
+      "variants": [
+        { "sku": "RH-BB-06-S", "name": "سنجل", "price": 100, "sortOrder": 0 },
+        { "sku": "RH-BB-06-D", "name": "دبل", "price": 155, "sortOrder": 1 }
+      ]
+    },
+    {
+      "sku": "RH-SW-01",
+      "categorySlug": "syrian-wraps",
+      "name": "ملفوف بطاطس",
+      "description": null,
+      "price": 40,
+      "tags": [],
+      "sortOrder": 1,
+      "variants": []
+    },
+    {
+      "sku": "RH-SW-02",
+      "categorySlug": "syrian-wraps",
+      "name": "ملفوف كرسبي",
+      "description": null,
+      "price": 75,
+      "tags": [],
+      "sortOrder": 2,
+      "variants": []
+    },
+    {
+      "sku": "RH-SW-03",
+      "categorySlug": "syrian-wraps",
+      "name": "ملفوف بيف",
+      "description": null,
+      "price": 75,
+      "tags": [],
+      "sortOrder": 3,
+      "variants": []
+    },
+    {
+      "sku": "RH-RF-01",
+      "categorySlug": "rizo-and-fries",
+      "name": "ريزو كرسبي",
+      "description": null,
+      "price": 75,
+      "tags": [],
+      "sortOrder": 1,
+      "variants": []
+    },
+    {
+      "sku": "RH-RF-02",
+      "categorySlug": "rizo-and-fries",
+      "name": "فرايز تشكن",
+      "description": null,
+      "price": 75,
+      "tags": [],
+      "sortOrder": 2,
+      "variants": []
+    },
+    {
+      "sku": "RH-RF-03",
+      "categorySlug": "rizo-and-fries",
+      "name": "ريزو بيف",
+      "description": null,
+      "price": 75,
+      "tags": [],
+      "sortOrder": 3,
+      "variants": []
+    },
+    {
+      "sku": "RH-HW-01",
+      "categorySlug": "hawawshi",
+      "name": "حواوشي رهيب",
+      "description": null,
+      "price": 55,
+      "tags": [],
+      "sortOrder": 1,
+      "variants": []
+    },
+    {
+      "sku": "RH-HW-02",
+      "categorySlug": "hawawshi",
+      "name": "حواوشي موتزاريلا",
+      "description": null,
+      "price": 70,
+      "tags": [],
+      "sortOrder": 2,
+      "variants": []
+    }
+  ]
+}
