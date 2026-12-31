@@ -767,7 +767,11 @@ async function main() {
           type: orderType,
           ...(orderType === 'dine_in' ? { table_id: 'kds-reconcile-table' } : {}),
           ...(orderType === 'delivery'
-            ? { delivery_customer_name: 'KDS Delivery Customer', delivery_address: '123 Pickup St' }
+            ? {
+                delivery_customer_name: 'KDS Delivery Customer',
+                delivery_customer_phone: '01012345678',
+                delivery_address: '123 Pickup St',
+              }
             : {}),
           ...(orderType === 'online'
             ? { online_platform: 'ubereats', external_order_id: `ext-1401-${orderType}` }

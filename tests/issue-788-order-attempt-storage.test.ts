@@ -27,7 +27,10 @@ const {
   classifyOrderRequestFailure,
   clearOrderAttempt,
   doesAttemptMatchStore,
+  canonicalizeOrderFingerprint,
   fingerprintsMatchAcrossScheduleToggle,
+  fingerprintsMatchCartAttempt,
+  fingerprintsMatchUnscheduled,
   getPrepaidOrderAttemptStorageKey,
   getScheduleRejectionCode,
   isDefinitiveScheduleRejection,
@@ -1259,6 +1262,182 @@ function main() {
     doesAttemptMatchStore(legacyNoStoreAttempt, '2', '1'),
     false,
     'legacy attempt without storeId does not match after switching to another store',
+  );
+
+  assert.equal(
+    doesAttemptMatchStore(legacyNoStoreAttempt, '2', '1'),
+    false,
+    'legacy attempt without storeId does not match after switching to another store',
+  );
+
+  // Canonical cross-flow fingerprint matching (orderPayload vs buildCartFingerprintFromState)
+  const rawCartState = {
+    tableId: null,
+    customerId: null,
+    orderType: 'delivery',
+    guestCount: 1,
+    orderNotes: '',
+    scheduledFor: '',
+    onlinePlatform: '',
+    externalOrderId: '',
+    deliveryMode: 'private',
+    deliveryCustomerName: 'أحمد',
+    deliveryCustomerPhone: '01012345678',
+    deliveryCourierName: '',
+    deliveryAddress: 'شارع النصر',
+    deliveryZoneId: '',
+    expectedPaymentMethod: 'pending',
+    expectedPaymentMethodId: null,
+    deliveryNote: '',
+    items: [],
+    waivedChargeIds: new Set(['c2', 'c1']),
+    optedInChargeIds: new Set(['o2', 'o1']),
+  };
+  const deliveryOrderItems = [{ product_id: 'burger-1', quantity: 2, unit_price: 100 }];
+  const canonicalCartFp = buildCartFingerprintFromState(rawCartState, deliveryOrderItems);
+  assert.equal(
+    canonicalCartFp,
+    canonicalizeOrderFingerprint(canonicalCartFp),
+    'buildCartFingerprintFromState emits canonical JSON',
+  );
+  // Simulate handlePlaceOrder({ payOnDelivery: true }) JSON key order and omitted empty keys
+  const podPayloadFp = JSON.stringify({
+    table_id: null,
+    customer_id: null,
+    type: 'delivery',
+    guest_count: 1,
+    delivery_mode: 'private',
+    delivery_customer_name: 'أحمد',
+    delivery_customer_phone: '01012345678',
+    delivery_address: 'شارع النصر',
+    expected_payment_method: 'pending',
+    pay_on_delivery: true,
+    waived_charge_ids: ['c1', 'c2'],
+    opted_in_charge_ids: ['o1', 'o2'],
+    items: [{ unit_price: 100, quantity: 2, product_id: 'burger-1' }],
+  });
+  assert.equal(
+    fingerprintsMatchCartAttempt(podPayloadFp, canonicalCartFp),
+    true,
+    'pay_on_delivery payload blocks competing prepaid/quick-cash checkout despite key order and empty strings',
+  );
+  assert.equal(
+    fingerprintsMatchAcrossScheduleToggle(podPayloadFp, canonicalCartFp),
+    false,
+    'pay_on_delivery payload does NOT share Idempotency-Key with immediate payload',
+  );
+  const scheduledPodFp = JSON.stringify({
+    ...JSON.parse(podPayloadFp),
+    scheduled_for: '2026-12-30T10:00:00.000Z',
+  });
+  assert.equal(
+    fingerprintsMatchUnscheduled(scheduledPodFp, canonicalCartFp),
+    true,
+    'matchesStoredSchedule preserves scheduled_for across pay_on_delivery and key-order drift',
+  );
+  assert.equal(
+    fingerprintsMatchCartAttempt(scheduledPodFp, canonicalCartFp),
+    true,
+    'scheduled pay_on_delivery blocks competing unscheduled cart attempt',
+  );
+  const sendToPaymentFp = JSON.stringify({
+    type: 'takeaway',
+    special_instructions: undefined,
+    dispatch_policy: 'on_payment',
+    waived_charge_ids: ['c2', 'c1'],
+    opted_in_charge_ids: [],
+    items: [{ product_id: 'fries-1', quantity: 1, unit_price: 40 }],
+  });
+  const takeawayCartFp = buildCartFingerprintFromState(
+    {
+      tableId: null,
+      customerId: null,
+      orderType: 'takeaway',
+      guestCount: 1,
+      orderNotes: '',
+      scheduledFor: '',
+      onlinePlatform: '',
+      externalOrderId: '',
+      deliveryMode: 'private',
+      deliveryCustomerName: '',
+      deliveryCustomerPhone: '',
+      deliveryCourierName: '',
+      deliveryAddress: '',
+      deliveryZoneId: '',
+      expectedPaymentMethod: '',
+      expectedPaymentMethodId: null,
+      deliveryNote: '',
+      items: [],
+      waivedChargeIds: new Set(['c1', 'c2']),
+      optedInChargeIds: new Set(),
+    },
+    [{ product_id: 'fries-1', quantity: 1, unit_price: 40 }],
+  );
+  assert.equal(
+    fingerprintsMatchCartAttempt(sendToPaymentFp, takeawayCartFp),
+    true,
+    'on_payment takeaway attempt blocks competing prepaid/quick-cash attempt',
+  );
+  assert.equal(
+    fingerprintsMatchAcrossScheduleToggle(sendToPaymentFp, takeawayCartFp),
+    false,
+    'on_payment takeaway attempt does NOT reuse Idempotency-Key for immediate order',
+  );
+  const legacyRawEmptyNotesFp = JSON.stringify({
+    table_id: null,
+    customer_id: null,
+    type: 'takeaway',
+    guest_count: 1,
+    special_instructions: '',
+    online_platform: '',
+    external_order_id: '',
+    delivery_address: '',
+    delivery_zone_id: '',
+    expected_payment_method: '',
+    delivery_note: '',
+    items: [{ product_id: 'fries-1', quantity: 1, unit_price: 40 }],
+    waived_charge_ids: ['c1', 'c2'],
+    opted_in_charge_ids: [],
+  });
+  assert.equal(
+    fingerprintsMatchAcrossScheduleToggle(legacyRawEmptyNotesFp, takeawayCartFp),
+    true,
+    'legacy stored fingerprint with empty strings still matches canonical cart fingerprint',
+  );
+  const modifiedTakeawayFp = buildCartFingerprintFromState(
+    {
+      tableId: null,
+      customerId: null,
+      orderType: 'takeaway',
+      guestCount: 1,
+      orderNotes: 'no salt',
+      scheduledFor: '',
+      onlinePlatform: '',
+      externalOrderId: '',
+      deliveryMode: 'private',
+      deliveryCustomerName: '',
+      deliveryCustomerPhone: '',
+      deliveryCourierName: '',
+      deliveryAddress: '',
+      deliveryZoneId: '',
+      expectedPaymentMethod: '',
+      expectedPaymentMethodId: null,
+      deliveryNote: '',
+      items: [],
+      waivedChargeIds: new Set(['c1', 'c2']),
+      optedInChargeIds: new Set(),
+    },
+    [{ product_id: 'fries-1', quantity: 1, unit_price: 40 }],
+  );
+  assert.equal(
+    fingerprintsMatchCartAttempt(sendToPaymentFp, modifiedTakeawayFp),
+    false,
+    'modified cart notes do not falsely collide with prior on_payment attempt',
+  );
+  assert.equal(
+    fingerprintsMatchUnscheduled(scheduledPodFp, modifiedTakeawayFp),
+    false,
+    'different order items/type do not falsely match unscheduled helper',
   );
 
   console.log('Issue #788 order-attempt storage tests passed');

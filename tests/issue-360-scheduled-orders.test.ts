@@ -3234,6 +3234,208 @@ async function main() {
           'true',
           'scheduled_orders_enabled persists true',
         );
+
+        // 11g. Single-item refund on unreleased scheduled order is blocked (409),
+        // and releaseScheduledOrder skips any pre-existing refunded/void_adjustment rows safely.
+        const readyProdRes = await api(baseUrl, '/api/products', {
+          method: 'POST',
+          headers: owner.authHeader,
+          body: {
+            name: 'Bottled Water',
+            price: 20,
+            category_id: 'cat-sched',
+            requires_kitchen: false,
+            track_inventory: true,
+            stock_quantity: 10,
+          },
+        });
+        assertEqualOrThrow(readyProdRes.status, 201, 'ready-made product created');
+        const readyProdId = String(readyProdRes.data.product.id);
+
+        const cookedProdRes = await api(baseUrl, '/api/products', {
+          method: 'POST',
+          headers: owner.authHeader,
+          body: {
+            name: 'Grilled Burger',
+            price: 100,
+            category_id: 'cat-sched',
+            requires_kitchen: true,
+            track_inventory: true,
+            stock_quantity: 10,
+          },
+        });
+        assertEqualOrThrow(cookedProdRes.status, 201, 'cooked product created');
+        const cookedProdId = String(cookedProdRes.data.product.id);
+
+        const schedReadyOrderRes = await api(baseUrl, '/api/orders', {
+          method: 'POST',
+          headers: owner.authHeader,
+          body: {
+            type: 'takeaway',
+            scheduled_for: new Date(Date.now() + 3 * 60 * 60 * 1000).toISOString(),
+            items: [
+              { product_id: readyProdId, quantity: 2 },
+              { product_id: cookedProdId, quantity: 1 },
+            ],
+          },
+        });
+        assertEqualOrThrow(schedReadyOrderRes.status, 201, 'scheduled order with ready-made created');
+        const schedReadyOrderId = Number(schedReadyOrderRes.data.order.id);
+        const schedReadyBillRes = await api(baseUrl, '/api/bills/generate', {
+          method: 'POST',
+          headers: owner.authHeader,
+          body: { order_id: String(schedReadyOrderId) },
+        });
+        assertEqualOrThrow(schedReadyBillRes.status, 201, 'bill generated for ready-made scheduled order');
+        const schedReadyBillId = Number(schedReadyBillRes.data.bill.id);
+        const schedReadyPayRes = await api(baseUrl, `/api/bills/${schedReadyBillId}/payment`, {
+          method: 'POST',
+          headers: owner.authHeader,
+          body: { method: 'cash' },
+        });
+        assertEqualOrThrow(schedReadyPayRes.status, 200, 'scheduled ready-made order paid');
+
+        const readyLine = db
+          .prepare('SELECT id, total FROM order_items WHERE order_id = ? AND product_id = ?')
+          .get(schedReadyOrderId, readyProdId) as { id: number; total: number };
+        const blockedItemRefund = await api(baseUrl, '/api/refunds', {
+          method: 'POST',
+          headers: owner.authHeader,
+          body: {
+            bill_id: schedReadyBillId,
+            order_item_id: readyLine.id,
+            method: 'cash',
+            override_pin: '9999',
+            approver_id: owner.user.id,
+            reason: 'Customer dropped water before pickup',
+          },
+        });
+        assertEqualOrThrow(
+          blockedItemRefund.status,
+          409,
+          'single-item refund on unreleased scheduled ready-made item rejected with 409',
+        );
+        assertEqualOrThrow(
+          blockedItemRefund.data.display_code,
+          'unreleased_order_item_refund_blocked',
+          'returns unreleased_order_item_refund_blocked display_code',
+        );
+
+        // Simulate legacy pre-fix DB containing refunded ready-made row + positive void_adjustment row
+        // (with requires_kitchen=1 and variant_id=NULL) alongside one active cooked item.
+        db.prepare("UPDATE order_items SET status = 'refunded' WHERE id = ?").run(readyLine.id);
+        const legacyAdj = db
+          .prepare(
+            `INSERT INTO order_items (
+               order_id, product_id, product_name, unit_price, quantity,
+               subtotal, total, variant_id, requires_kitchen, status, created_at, updated_at
+             ) VALUES (?, ?, 'Refund: Bottled Water', -20, 2, -40, -40, NULL, 1, 'void_adjustment', ?, ?)`,
+          )
+          .run(schedReadyOrderId, readyProdId, now(), now());
+        const legacyAdjId = Number(legacyAdj.lastInsertRowid);
+        const readyStockBefore = productStock(db, readyProdId);
+        const cookedStockBefore = productStock(db, cookedProdId);
+        const printsBeforeLegacyRelease = kotPrintCalls.length;
+        db.prepare("UPDATE orders SET scheduled_for = '2000-01-01T00:00:00.000Z' WHERE id = ?").run(
+          schedReadyOrderId,
+        );
+        const legacyRelease = await releaseScheduledOrder(db, schedReadyOrderId, {
+          trigger: 'manual',
+          actorUserId: owner.user.id,
+        });
+        assertEqualOrThrow(
+          legacyRelease.outcome,
+          'released',
+          'legacy order with refunded + void_adjustment rows releases active cooked item',
+        );
+        assertEqualOrThrow(
+          productStock(db, readyProdId),
+          readyStockBefore,
+          'refunded ready-made item and void_adjustment do NOT deduct stock',
+        );
+        assertEqualOrThrow(
+          productStock(db, cookedProdId),
+          cookedStockBefore - 1,
+          'active cooked item stock deducted exactly once',
+        );
+        const afterReadyLine = db
+          .prepare('SELECT status, inventory_deducted_quantity FROM order_items WHERE id = ?')
+          .get(readyLine.id) as { status: string; inventory_deducted_quantity: number };
+        assertEqualOrThrow(afterReadyLine.status, 'refunded', 'refunded item status stays refunded');
+        assertEqualOrThrow(
+          Number(afterReadyLine.inventory_deducted_quantity),
+          0,
+          'refunded item inventory_deducted_quantity stays 0',
+        );
+        const afterLegacyAdj = db
+          .prepare('SELECT status, inventory_deducted_quantity FROM order_items WHERE id = ?')
+          .get(legacyAdjId) as { status: string; inventory_deducted_quantity: number };
+        assertEqualOrThrow(
+          afterLegacyAdj.status,
+          'void_adjustment',
+          'void_adjustment status stays void_adjustment',
+        );
+        assertEqualOrThrow(
+          Number(afterLegacyAdj.inventory_deducted_quantity),
+          0,
+          'void_adjustment inventory_deducted_quantity stays 0',
+        );
+        if (kotPrintCalls.length > printsBeforeLegacyRelease) {
+          const latestKot = kotPrintCalls[kotPrintCalls.length - 1];
+          const printedNames = JSON.stringify(latestKot);
+          assertOrThrow(
+            !printedNames.includes('Refund: Bottled Water'),
+            'no bogus Refund KOT printed for void_adjustment row',
+          );
+        }
+
+        // Legacy case where every item is refunded on a partially_refunded bill (e.g. delivery fee remains)
+        const allRefundedSchedRes = await api(baseUrl, '/api/orders', {
+          method: 'POST',
+          headers: owner.authHeader,
+          body: {
+            type: 'delivery',
+            delivery_customer_name: 'Test Refund',
+            delivery_customer_phone: '01012345678',
+            delivery_charge: 15,
+            scheduled_for: '2000-01-01T00:00:00.000Z',
+            items: [{ product_id: readyProdId, quantity: 1 }],
+          },
+        });
+        assertEqualOrThrow(allRefundedSchedRes.status, 201, 'all-refunded fixture created');
+        const allRefundedOrderId = Number(allRefundedSchedRes.data.order.id);
+        const allRefundedBillRes = await api(baseUrl, '/api/bills/generate', {
+          method: 'POST',
+          headers: owner.authHeader,
+          body: { order_id: String(allRefundedOrderId) },
+        });
+        assertEqualOrThrow(allRefundedBillRes.status, 201, 'all-refunded bill generated');
+        const allRefundedBillId = Number(allRefundedBillRes.data.bill.id);
+        await api(baseUrl, `/api/bills/${allRefundedBillId}/payment`, {
+          method: 'POST',
+          headers: owner.authHeader,
+          body: { method: 'cash' },
+        });
+        db.prepare("UPDATE bills SET payment_status = 'partially_refunded' WHERE id = ?").run(
+          allRefundedBillId,
+        );
+        db.prepare("UPDATE order_items SET status = 'refunded' WHERE order_id = ?").run(
+          allRefundedOrderId,
+        );
+        const allRefundedRelease = await releaseScheduledOrder(db, allRefundedOrderId, {
+          trigger: 'manual',
+          actorUserId: owner.user.id,
+        });
+        assertEqualOrThrow(
+          allRefundedRelease.outcome,
+          'blocked',
+          'order with zero active items and partially_refunded bill blocks cleanly',
+        );
+        assertEqualOrThrow(
+          allRefundedRelease.reason,
+          'refunded',
+          'blocked reason identifies refunded state',
+        );
       } finally {
         Module._resolveFilename = origResolveFilename;
       }

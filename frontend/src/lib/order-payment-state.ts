@@ -23,9 +23,10 @@ export function isPayableBillStatus(status: unknown): boolean {
   return status === 'unpaid' || status === 'partial' || status === 'partially_paid';
 }
 
-export function isPayableBill(bill: Pick<Bill, 'payment_status'> | null | undefined): boolean {
+export function isPayableBill(bill: Pick<Bill, 'payment_status'> & Partial<Pick<Bill, 'balance'>> | null | undefined): boolean {
   if (!bill) return false;
-  return isPayableBillStatus(bill.payment_status);
+  return isPayableBillStatus(bill.payment_status) ||
+    (bill.payment_status === 'partially_refunded' && Number(bill.balance) > 0);
 }
 
 export function canPayScheduledOrder(order: Pick<Order, 'bill' | 'bills'>): boolean {
@@ -126,7 +127,7 @@ export function resolveOrderPaymentStatus(
 
 export function isBillPayableForCheckout(bill: Bill): boolean {
   const status = bill.payment_status;
-  if (status === 'paid' || status === 'partially_refunded' || status === 'refunded') {
+  if (!isPayableBill(bill)) {
     return false;
   }
   const balance = Number(bill.balance ?? 0);
@@ -137,8 +138,11 @@ export function isBillPayableForCheckout(bill: Bill): boolean {
 }
 
 export function canCheckoutOrder(order: Pick<Order, 'status' | 'bill' | 'bills'>): boolean {
-  if (order.status === 'completed' || order.status === 'cancelled') return false;
+  if (order.status === 'cancelled') return false;
   const bills = getOrderBills(order);
+  if (order.status === 'completed') {
+    return bills.some((bill) => Number(bill.balance) > 0 && isBillPayableForCheckout(bill));
+  }
   if (bills.length === 0) return true;
   return bills.some(isBillPayableForCheckout);
 }

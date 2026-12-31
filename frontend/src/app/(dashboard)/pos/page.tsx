@@ -37,7 +37,13 @@ import type {
 import PosTopbar from '@/components/pos/PosTopbar';
 import { PaymentTicketConfirmationModal } from '@/components/pos/PaymentTicketConfirmationModal';
 import type { Counter } from '@/lib/types';
-import { canPayScheduledOrder, isPayableBill } from '@/lib/order-payment-state';
+import {
+  canPayScheduledOrder,
+  getOrderBills,
+  isBillPayableForCheckout,
+  isPayableBill,
+} from '@/lib/order-payment-state';
+import { buildTaxPreviewPayload } from '@/lib/tax-preview-payload';
 import { formatScheduledInstantForDisplay, parseScheduledForInput } from '@/lib/scheduled-time';
 import dynamic from 'next/dynamic';
 import Link from 'next/link';
@@ -104,11 +110,14 @@ import {
   clearOrderAttempt,
   doesAttemptMatchStore,
   fingerprintsMatchAcrossScheduleToggle,
+  fingerprintsMatchCartAttempt,
+  fingerprintsMatchUnscheduled,
   getPrepaidOrderAttemptStorageKey,
   getScheduleRejectionCode,
   isDefinitiveScheduleRejection,
   isSupportedFailureOperation,
   normalizeAttemptStoreId,
+  parseStoredAttemptPayOnDelivery,
   parseStoredAttemptScheduledFor,
   persistOrderAttempt,
   readOrderAttempt,
@@ -116,6 +125,11 @@ import {
   resolveRetryScheduledFor,
   buildCartFingerprintFromState,
 } from '@/lib/order-attempt';
+import { calculateAppliedCharges } from '@/lib/charges';
+import { chargesForOrderType, useChargesStore } from '@/store/charges';
+import { activeDeliveryZones } from '@/lib/delivery-zones';
+import { useDeliveryZonesStore } from '@/store/delivery-zones';
+import { getCurrencyFractionDigits } from '@countries';
 import {
   buildPosSupportTicketRequestBody,
   buildPrinterOperationFailureSupportPayload,
@@ -254,6 +268,10 @@ const isUsablePrepaidAttempt = (attempt: PrepaidAttempt): boolean =>
   !!attempt.orderIdempotencyKey &&
   !!attempt.paymentIdempotencyKey;
 
+interface LegacyQuickCashPaymentRequest {
+  customer_id: string | number | null;
+}
+
 const parsePrepaidPaymentRequest = (serialized: string): PrepaidPaymentRequest | null => {
   try {
     const value: unknown = JSON.parse(serialized);
@@ -268,6 +286,13 @@ const parsePrepaidPaymentRequest = (serialized: string): PrepaidPaymentRequest |
         typeof record.customer_id !== 'number')
     )
       return null;
+    const isSingleZeroCash =
+      record.payments.length === 1 &&
+      Boolean(record.payments[0]) &&
+      typeof record.payments[0] === 'object' &&
+      !Array.isArray(record.payments[0]) &&
+      (record.payments[0] as Record<string, unknown>).method === 'cash' &&
+      (record.payments[0] as Record<string, unknown>).amount === 0;
     const payments: PrepaidPaymentRequest['payments'] = [];
     for (const line of record.payments) {
       if (!line || typeof line !== 'object' || Array.isArray(line)) return null;
@@ -284,7 +309,7 @@ const parsePrepaidPaymentRequest = (serialized: string): PrepaidPaymentRequest |
         payment.method.length === 0 ||
         typeof payment.amount !== 'number' ||
         !Number.isFinite(payment.amount) ||
-        payment.amount <= 0 ||
+        (payment.amount <= 0 && !isSingleZeroCash) ||
         (payment.payment_method_id !== undefined &&
           typeof payment.payment_method_id !== 'number') ||
         (payment.transaction_id !== undefined && typeof payment.transaction_id !== 'string')
@@ -302,6 +327,39 @@ const parsePrepaidPaymentRequest = (serialized: string): PrepaidPaymentRequest |
       });
     }
     return { payments, customer_id: record.customer_id as string | number | null };
+  } catch {
+    return null;
+  }
+};
+
+// Read-only compatibility matcher for pre-fix quick-cash attempts persisted before
+// handleQuickCashPay switched to explicit numeric amounts on POST /bills/:id/payments.
+const parseLegacyQuickCashPaymentRequest = (
+  serialized: string,
+): LegacyQuickCashPaymentRequest | null => {
+  try {
+    const value: unknown = JSON.parse(serialized);
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+    const record = value as Record<string, unknown>;
+    if (
+      Object.keys(record).sort().join(',') !== 'customer_id,payments' ||
+      !Array.isArray(record.payments) ||
+      record.payments.length !== 1 ||
+      (record.customer_id !== null &&
+        typeof record.customer_id !== 'string' &&
+        typeof record.customer_id !== 'number')
+    )
+      return null;
+    const line = record.payments[0];
+    if (!line || typeof line !== 'object' || Array.isArray(line)) return null;
+    const payment = line as Record<string, unknown>;
+    if (
+      Object.keys(payment).sort().join(',') !== 'amount,method' ||
+      payment.method !== 'cash' ||
+      payment.amount !== null
+    )
+      return null;
+    return { customer_id: record.customer_id as string | number | null };
   } catch {
     return null;
   }
@@ -441,6 +499,7 @@ export default function POSPage() {
   const [checkoutOverridePin, setCheckoutOverridePin] = useState<string | undefined>();
   const [showCustomerPrompt, setShowCustomerPrompt] = useState(false);
   const [deliveryCustomerNameError, setDeliveryCustomerNameError] = useState(false);
+  const [deliveryCustomerPhoneError, setDeliveryCustomerPhoneError] = useState(false);
   const [deliveryCourierNameError, setDeliveryCourierNameError] = useState(false);
   const [topbarCustomerModalOpen, setTopbarCustomerModalOpen] = useState(false);
   const [promptCustomerModalOpen, setPromptCustomerModalOpen] = useState(false);
@@ -552,6 +611,7 @@ export default function POSPage() {
   });
   const activeSubmissionTokenRef = useRef<symbol | null>(null);
   const prepaidSubmissionTokenRef = useRef<symbol | null>(null);
+  const deliveryQuickCashConfirmOpenRef = useRef(false);
   const prepaidRecoveryRef = useRef<typeof prepaidRecovery>(null);
   const prepaidFailureRef = useRef<typeof prepaidFailure>(null);
 
@@ -1364,7 +1424,7 @@ export default function POSPage() {
     currentTenant?.currency || '',
     getCountryByCode(currentTenant?.country ?? '')?.locale,
   );
-  const { printBill, printKot } = usePrinterStore();
+  const { printBill, printKot, printDeliverySlip } = usePrinterStore();
   const billingIsPrepaid = isPrepaidBilling(billingType, serviceModel, cart.orderType);
   const shouldTakePaymentNow = billingIsPrepaid;
 
@@ -1912,8 +1972,12 @@ export default function POSPage() {
         cartState.orderType === 'delivery'
           ? cartState.deliveryCustomerName?.trim() || undefined
           : undefined,
+      delivery_customer_phone:
+        cartState.orderType === 'delivery'
+          ? cartState.deliveryCustomerPhone?.trim() || undefined
+          : undefined,
       delivery_courier_name:
-        cartState.orderType === 'delivery' && cartState.deliveryMode === 'external'
+        cartState.orderType === 'delivery'
           ? cartState.deliveryCourierName?.trim() || undefined
           : undefined,
       delivery_address:
@@ -1942,11 +2006,8 @@ export default function POSPage() {
       const currentScheduledFor = cartState.scheduledFor?.trim() || '';
       if (currentScheduledFor && currentScheduledFor !== storedScheduledFor) return undefined;
       if (
-        fingerprintsMatchAcrossScheduleToggle(storedFingerprint, unscheduledCartFingerprint) ||
-        fingerprintsMatchAcrossScheduleToggle(
-          storedFingerprint,
-          unscheduledPostpaidOrderFingerprint,
-        )
+        fingerprintsMatchUnscheduled(storedFingerprint, unscheduledCartFingerprint) ||
+        fingerprintsMatchUnscheduled(storedFingerprint, unscheduledPostpaidOrderFingerprint)
       ) {
         return storedScheduledFor;
       }
@@ -2314,6 +2375,18 @@ export default function POSPage() {
       return false;
     }
     setDeliveryCustomerNameError(false);
+    if (!pendingOrder && cart.orderType === 'delivery' && !cart.deliveryCustomerPhone.trim()) {
+      setDeliveryCustomerPhoneError(true);
+      toast.error(t('deliveryCustomerPhoneRequired'));
+      if (typeof document !== 'undefined') {
+        const input = document.querySelector<HTMLInputElement>(
+          '[data-testid="pos-delivery-customer-phone-inline-input"]',
+        );
+        input?.focus();
+      }
+      return false;
+    }
+    setDeliveryCustomerPhoneError(false);
     if (
       !pendingOrder &&
       cart.orderType === 'delivery' &&
@@ -2389,12 +2462,117 @@ export default function POSPage() {
   const buildCurrentCartFingerprint = (orderItems = cart.items.map(cartItemToOrderItem)) =>
     buildCartFingerprint(cart, orderItems);
 
-  const handlePlaceOrder = async () => {
+  const notifyDeferredDeliveryPlaced = (order: Order, originContext: SupportErrorContextSnapshot) => {
+    const customer = order.customer;
+    const phone =
+      order.delivery_customer_phone ||
+      (customer?.phone
+        ? customer.country_code && !customer.phone.startsWith(customer.country_code)
+          ? `${customer.country_code} ${customer.phone}`
+          : customer.phone
+        : '');
+    const message =
+      order.release_status === 'scheduled' && order.scheduled_for
+        ? t('scheduledOrderPlaced', {
+            number: order.order_number,
+            time: formatScheduledInstantForDisplay(
+              order.scheduled_for,
+              storeTimezone || currentTenant?.timezone || 'UTC',
+            ),
+          })
+        : t('orderPlacedPayOnDelivery', { number: order.order_number });
+
+    toast.custom(
+      (toastInstance) => (
+        <div
+          data-testid="pos-deferred-delivery-toast"
+          className={`${toastInstance.visible ? 'animate-in fade-in slide-in-from-top-2' : 'animate-out fade-out'} pointer-events-auto flex max-w-md items-center gap-3 rounded-xl border border-border bg-card px-4 py-3 text-sm text-foreground shadow-lg`}
+        >
+          <div className="min-w-0 flex-1">
+            <p className="font-semibold leading-snug">{message}</p>
+          </div>
+          <button
+            type="button"
+            data-testid="pos-deferred-delivery-print-slip-btn"
+            onClick={async () => {
+              toast.dismiss(toastInstance.id);
+              if (!checkSessionCurrent(originContext)) return;
+              try {
+                const warnings = await printDeliverySlip(order, {
+                  name: order.delivery_customer_name || customer?.name || '',
+                  phone,
+                  address: order.delivery_address || customer?.address || '',
+                });
+                showPrintWarningsToast(warnings);
+                toast.success(tOrders('printDeliverySlip'));
+              } catch (err) {
+                const detail =
+                  err instanceof Error && err.message ? err.message : tOrders('printReceiptFailed');
+                toast.error(detail);
+              }
+            }}
+            className="shrink-0 rounded-lg border border-brand/40 bg-brand/10 px-3 py-1.5 text-xs font-semibold text-brand transition-colors hover:bg-brand/20"
+          >
+            {t('printDeliverySlipAction')}
+          </button>
+          <button
+            type="button"
+            aria-label={t('close')}
+            onClick={() => toast.dismiss(toastInstance.id)}
+            className="shrink-0 rounded-md p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      ),
+      { duration: 10000 },
+    );
+  };
+
+  const handlePlaceOrder = async (options?: { payOnDelivery?: boolean }) => {
+    if (submitting || activeSubmissionTokenRef.current || prepaidSubmissionTokenRef.current) return;
     if (!validateOrderPreflight()) return;
 
+    const isPayOnDelivery = Boolean(options?.payOnDelivery && cart.orderType === 'delivery');
     const cartFingerprint = buildCurrentCartFingerprint();
-    // Prepaid stores collect payment before finishing the order.
-    if (shouldTakePaymentNow && !pendingOrder) {
+    // Prepaid stores collect payment before finishing the order unless the cashier explicitly defers a delivery order.
+    if (shouldTakePaymentNow && !pendingOrder && !isPayOnDelivery) {
+      try {
+        const storedPostpaid = readPostpaidAttempt();
+        if (
+          storedPostpaid &&
+          storedPostpaid.userId === activeUserId &&
+          doesAttemptMatchStore(storedPostpaid, currentStoreId, initialStoreIdRef.current) &&
+          fingerprintsMatchCartAttempt(storedPostpaid.fingerprint, cartFingerprint)
+        ) {
+          const completedOrder = storedPostpaid.order;
+          reportOrderFailure({
+            code: completedOrder ? 'order.retry_state.cleanup_failed' : 'order.retry_state.pending',
+            title: completedOrder
+              ? t('orderPlaced', { number: completedOrder.order_number })
+              : t('placeOrderFailed'),
+            message: completedOrder ? t('saleCompleteCleanupFailed') : t('operationOutcomeUnknown'),
+            nextStep: completedOrder
+              ? t('saleCompleteCheckOrders')
+              : t('operationCheckBeforeRetry'),
+            detail: completedOrder
+              ? 'A matching deferred order attempt already has a confirmed order'
+              : 'A matching deferred order attempt is unresolved and cannot be replaced with prepaid checkout',
+            status: null,
+            operation: 'order.create',
+            stage: completedOrder ? 'cleanup' : 'retry_state',
+            outcome: completedOrder ? 'applied' : 'unknown',
+            reasonCode: completedOrder
+              ? 'order.retry_state.cleanup_failed'
+              : 'order.retry_state.pending',
+            correlationId: storedPostpaid.operationId,
+            originContext: readLiveSupportContext(),
+          });
+          return;
+        }
+      } catch {
+        // Storage failures are reported when checkout is confirmed.
+      }
       let matchingAttempt: PrepaidAttempt | null = null;
       try {
         const storedAttempt = readPrepaidAttempt();
@@ -2544,6 +2722,38 @@ export default function POSPage() {
         addItemsAttemptRef.current = null;
         setPendingOrder(null);
       } else {
+        const priorPrepaidAttempt = readPrepaidAttempt(originUserId);
+        if (
+          priorPrepaidAttempt &&
+          priorPrepaidAttempt.userId === originUserId &&
+          doesAttemptMatchStore(priorPrepaidAttempt, originStoreId, initialStoreIdRef.current) &&
+          fingerprintsMatchCartAttempt(priorPrepaidAttempt.cartFingerprint, cartFingerprint)
+        ) {
+          const completedOrder = priorPrepaidAttempt.order;
+          reportOrderFailure({
+            code: completedOrder ? 'order.retry_state.cleanup_failed' : 'order.retry_state.pending',
+            title: completedOrder
+              ? t('orderPlaced', { number: completedOrder.order_number })
+              : t('placeOrderFailed'),
+            message: completedOrder ? t('saleCompleteCleanupFailed') : t('operationOutcomeUnknown'),
+            nextStep: completedOrder
+              ? t('saleCompleteCheckOrders')
+              : t('operationCheckBeforeRetry'),
+            detail: completedOrder
+              ? 'A matching prepaid attempt already has a confirmed order and cannot be switched to deferred payment'
+              : 'A matching prepaid attempt for this cart is unresolved and cannot be replaced with a deferred order',
+            status: null,
+            operation: 'order.create',
+            stage: completedOrder ? 'cleanup' : 'retry_state',
+            outcome: completedOrder ? 'applied' : 'unknown',
+            reasonCode: completedOrder
+              ? 'order.retry_state.cleanup_failed'
+              : 'order.retry_state.pending',
+            correlationId: priorPrepaidAttempt.operationId,
+            originContext,
+          });
+          return;
+        }
         const priorOrderAttempt = readPostpaidAttempt(originUserId);
         const priorPostpaidMatchesStore =
           priorOrderAttempt?.userId === originUserId &&
@@ -2566,8 +2776,12 @@ export default function POSPage() {
             cart.orderType === 'delivery'
               ? cart.deliveryCustomerName.trim() || undefined
               : undefined,
+          delivery_customer_phone:
+            cart.orderType === 'delivery'
+              ? cart.deliveryCustomerPhone.trim() || undefined
+              : undefined,
           delivery_courier_name:
-            cart.orderType === 'delivery' && cart.deliveryMode === 'external'
+            cart.orderType === 'delivery'
               ? cart.deliveryCourierName.trim() || undefined
               : undefined,
           delivery_address:
@@ -2579,6 +2793,7 @@ export default function POSPage() {
           expected_payment_method_id:
             cart.orderType === 'delivery' ? (cart.expectedPaymentMethodId ?? undefined) : undefined,
           delivery_note: cart.orderType === 'delivery' ? cart.deliveryNote || undefined : undefined,
+          ...(isPayOnDelivery ? { pay_on_delivery: true } : {}),
           scheduled_for: resolveRetryScheduledFor({
             orderType: cart.orderType,
             scheduledOrdersEnabled,
@@ -2609,7 +2824,9 @@ export default function POSPage() {
           : baseOrderFingerprint;
         if (
           priorPostpaidMatchesStore &&
-          fingerprintsMatchAcrossScheduleToggle(priorOrderAttempt.fingerprint, cartFingerprint)
+          fingerprintsMatchCartAttempt(priorOrderAttempt.fingerprint, cartFingerprint) &&
+          (parseStoredAttemptPayOnDelivery(priorOrderAttempt.fingerprint) !== isPayOnDelivery ||
+            !matchesPriorPostpaidOrderAttempt)
         ) {
           const completedOrder = priorOrderAttempt.order;
           reportOrderFailure({
@@ -2715,7 +2932,9 @@ export default function POSPage() {
           selectedTableForKot ?? pendingTableForKot,
           selectedCustomerForKot ?? pendingCustomerForKot,
         );
-        if (data.order.release_status === 'scheduled' && data.order.scheduled_for) {
+        if (cart.orderType === 'delivery' && (isPayOnDelivery || !shouldTakePaymentNow)) {
+          notifyDeferredDeliveryPlaced(orderForKot, originContext);
+        } else if (data.order.release_status === 'scheduled' && data.order.scheduled_for) {
           toast.success(
             t('scheduledOrderPlaced', {
               number: data.order.order_number,
@@ -2894,12 +3113,98 @@ export default function POSPage() {
 
       const orderItems = cart.items.map(cartItemToOrderItem);
       const cartFingerprint = buildCurrentCartFingerprint(orderItems);
+      const priorPrepaidAttempt = readPrepaidAttempt(originUserId);
+      if (
+        priorPrepaidAttempt &&
+        priorPrepaidAttempt.userId === originUserId &&
+        doesAttemptMatchStore(priorPrepaidAttempt, originContext.storeId, initialStoreIdRef.current) &&
+        fingerprintsMatchCartAttempt(priorPrepaidAttempt.cartFingerprint, cartFingerprint)
+      ) {
+        const completedOrder = priorPrepaidAttempt.order;
+        reportOrderFailure({
+          code: completedOrder ? 'order.retry_state.cleanup_failed' : 'order.retry_state.pending',
+          title: completedOrder
+            ? t('orderPlaced', { number: completedOrder.order_number })
+            : t('placeOrderFailed'),
+          message: completedOrder ? t('saleCompleteCleanupFailed') : t('operationOutcomeUnknown'),
+          nextStep: completedOrder
+            ? t('saleCompleteCheckOrders')
+            : t('operationCheckBeforeRetry'),
+          detail: completedOrder
+            ? 'A matching prepaid attempt already has a confirmed order and cannot be sent to payment again'
+            : 'A matching prepaid attempt for this cart is unresolved and cannot be replaced with send-to-payment',
+          status: null,
+          operation: 'order.create',
+          stage: completedOrder ? 'cleanup' : 'retry_state',
+          outcome: completedOrder ? 'applied' : 'unknown',
+          reasonCode: completedOrder
+            ? 'order.retry_state.cleanup_failed'
+            : 'order.retry_state.pending',
+          correlationId: priorPrepaidAttempt.operationId,
+          originContext,
+        });
+        return;
+      }
       const storage = getAppendAttemptStorage();
       const storedAttempt = readPostpaidAttempt(originUserId);
-      const storedAttemptMatchesCart =
+      const storedPostpaidMatchesStore =
         storedAttempt?.userId === originUserId &&
-        doesAttemptMatchStore(storedAttempt, originContext.storeId, initialStoreIdRef.current) &&
-        fingerprintsMatchAcrossScheduleToggle(storedAttempt.fingerprint, cartFingerprint);
+        doesAttemptMatchStore(storedAttempt, originContext.storeId, initialStoreIdRef.current);
+      const orderPayloadPreview = {
+        type: cart.orderType,
+        table_id: cart.orderType === 'dine_in' ? cart.tableId : undefined,
+        customer_id: cart.customerId || undefined,
+        guest_count: cart.orderType === 'dine_in' ? cart.guestCount : undefined,
+        special_instructions: cart.orderNotes || undefined,
+        scheduled_for:
+          cart.orderType === 'takeaway'
+            ? resolveRetryScheduledFor({
+                orderType: cart.orderType,
+                scheduledOrdersEnabled,
+                cartScheduledFor: cart.scheduledFor,
+              })
+            : undefined,
+        dispatch_policy: 'on_payment',
+        waived_charge_ids: Array.from(cart.waivedChargeIds),
+        opted_in_charge_ids: Array.from(cart.optedInChargeIds),
+        items: orderItems,
+      };
+      const storedAttemptMatchesCart =
+        storedPostpaidMatchesStore &&
+        fingerprintsMatchAcrossScheduleToggle(
+          storedAttempt.fingerprint,
+          JSON.stringify(orderPayloadPreview),
+        );
+      if (
+        storedPostpaidMatchesStore &&
+        fingerprintsMatchCartAttempt(storedAttempt.fingerprint, cartFingerprint) &&
+        !storedAttemptMatchesCart
+      ) {
+        const completedOrder = storedAttempt.order;
+        reportOrderFailure({
+          code: completedOrder ? 'order.retry_state.cleanup_failed' : 'order.retry_state.pending',
+          title: completedOrder
+            ? t('orderSentToPaymentSuccess', { number: completedOrder.order_number })
+            : t('placeOrderFailed'),
+          message: completedOrder ? t('saleCompleteCleanupFailed') : t('operationOutcomeUnknown'),
+          nextStep: completedOrder
+            ? t('saleCompleteCheckOrders')
+            : t('operationCheckBeforeRetry'),
+          detail: completedOrder
+            ? 'A matching order attempt already has a confirmed order and cannot be sent to payment again'
+            : 'An unresolved order attempt for this cart cannot be replaced with send-to-payment',
+          status: null,
+          operation: 'order.create',
+          stage: completedOrder ? 'cleanup' : 'retry_state',
+          outcome: completedOrder ? 'applied' : 'unknown',
+          reasonCode: completedOrder
+            ? 'order.retry_state.cleanup_failed'
+            : 'order.retry_state.pending',
+          correlationId: storedAttempt.operationId,
+          originContext,
+        });
+        return;
+      }
       if (storedAttemptMatchesCart && storedAttempt.order) {
         reportOrderFailure({
           code: 'order.retry_state.cleanup_failed',
@@ -2917,28 +3222,15 @@ export default function POSPage() {
         });
         return;
       }
+      const storageKey = getPostpaidOrderAttemptStorageKey(originUserId);
+      const preservedScheduledFor = storedAttemptMatchesCart
+        ? parseStoredAttemptScheduledFor(storedAttempt.fingerprint)
+        : undefined;
       const attemptOperationId =
         (storedAttemptMatchesCart ? storedAttempt.operationId : undefined) ||
         createOperationReference() ||
         undefined;
       sendToPaymentOperationId = attemptOperationId || null;
-      const attempt: PostpaidAttempt = storedAttemptMatchesCart
-        ? {
-            ...storedAttempt,
-            ...(attemptOperationId ? { operationId: attemptOperationId } : {}),
-          }
-        : {
-            userId: originUserId,
-            fingerprint: cartFingerprint,
-            idempotencyKey: newIdempotencyKey(),
-            operationId: attemptOperationId,
-          };
-      const preservedScheduledFor = storedAttemptMatchesCart
-        ? parseStoredAttemptScheduledFor(storedAttempt.fingerprint)
-        : undefined;
-      const storageKey = getPostpaidOrderAttemptStorageKey(originUserId);
-      if (!savePostpaidAttempt(attempt, originUserId)) throw new OrderAttemptStorageError();
-
       const orderPayload = {
         type: cart.orderType,
         table_id: cart.orderType === 'dine_in' ? cart.tableId : undefined,
@@ -2959,6 +3251,18 @@ export default function POSPage() {
         opted_in_charge_ids: Array.from(cart.optedInChargeIds),
         items: orderItems,
       };
+      const attempt: PostpaidAttempt = storedAttemptMatchesCart
+        ? {
+            ...storedAttempt,
+            ...(attemptOperationId ? { operationId: attemptOperationId } : {}),
+          }
+        : {
+            userId: originUserId,
+            fingerprint: JSON.stringify(orderPayload),
+            idempotencyKey: newIdempotencyKey(),
+            operationId: attemptOperationId,
+          };
+      if (!savePostpaidAttempt(attempt, originUserId)) throw new OrderAttemptStorageError();
       attemptedScheduledFor = orderPayload.scheduled_for;
 
       const { data } = await api.post('/orders', orderPayload, {
@@ -3137,6 +3441,107 @@ export default function POSPage() {
     return true;
   };
 
+  const releaseSubmissionTokens = (submissionToken: symbol, isCurrent: () => boolean) => {
+    if (activeSubmissionTokenRef.current === submissionToken) {
+      activeSubmissionTokenRef.current = null;
+      if (isCurrent()) setSubmitting(false);
+    }
+    if (prepaidSubmissionTokenRef.current === submissionToken) {
+      prepaidSubmissionTokenRef.current = null;
+    }
+  };
+
+  const completeAlreadyPaidPrepaidAttempt = async (params: {
+    attempt: PrepaidAttempt;
+    paidBill: Bill;
+    originUserId: string | null;
+    originContext: SupportErrorContextSnapshot;
+    cartFingerprint: string;
+    selectedTableForKot?: Table;
+    selectedCustomerForKot?: Customer | null;
+    receiptCustomer?: { phone: string | null; country_code: string | null } | null;
+    closeModal: boolean;
+    showQuickToast: boolean;
+  }) => {
+    const {
+      attempt,
+      paidBill,
+      originUserId,
+      originContext,
+      cartFingerprint,
+      selectedTableForKot,
+      selectedCustomerForKot,
+      receiptCustomer,
+      closeModal,
+      showQuickToast,
+    } = params;
+    const isSessionCurrent = () => checkSessionCurrent(originContext);
+    const liveCart = useCartStore.getState();
+    const cartMatchesAttempt = fingerprintsMatchAcrossScheduleToggle(
+      attempt.cartFingerprint,
+      buildCartFingerprint(liveCart),
+    );
+    const orderForCompletion = paidBill.order ?? attempt.order;
+    const pointsEarned = Number((paidBill as Bill & { points_earned?: number }).points_earned) || 0;
+
+    if (cartMatchesAttempt && liveCart.tableId) {
+      try {
+        const deleted = await heldOrders.removeHeldOrder(
+          liveCart.tableId,
+          liveCart.heldOrderId || undefined,
+        );
+        if (!deleted && isSessionCurrent()) await heldOrders.fetchHeldOrders();
+      } catch {
+        // Non-fatal cleanup after already-settled payment.
+      }
+    }
+    if (cartMatchesAttempt && isSessionCurrent()) {
+      liveCart.clearCart();
+    } else if (buildCartFingerprint(useCartStore.getState()) === cartFingerprint) {
+      useCartStore.getState().clearCart();
+    }
+    clearPrepaidAttempt(originUserId);
+    if (!isSessionCurrent()) return null;
+
+    prepaidRecoveryRef.current = null;
+    prepaidFailureRef.current = null;
+    setPrepaidRecovery(null);
+    setPrepaidFailure(null);
+    setPrepaidModalAttempt(null);
+    if (closeModal) setShowPrepaidCheckout(false);
+    setMobileCartOpen(false);
+    await refreshTables();
+    void refreshScheduledOrders();
+    if (!isSessionCurrent()) return null;
+
+    const settledBillForOutput: Bill = {
+      ...paidBill,
+      order: orderForCompletion ?? undefined,
+    };
+    const custPhone =
+      paidBill.customer_id != null &&
+      String(paidBill.customer_id) === String(orderForCompletion?.customer_id ?? paidBill.customer_id)
+        ? (receiptCustomer ?? null)
+        : null;
+    if (showQuickToast) {
+      showQuickToastForSettledBill(settledBillForOutput, pointsEarned, custPhone, originContext);
+    }
+    if (orderForCompletion) {
+      await printKotIfEnabled(
+        enrichOrderForKot(orderForCompletion, selectedTableForKot, selectedCustomerForKot),
+        originContext,
+      );
+      if (!isSessionCurrent()) return null;
+    }
+    await printBillForTenant(settledBillForOutput, false, undefined, originContext);
+    if (!isSessionCurrent()) return null;
+    return {
+      bill: settledBillForOutput,
+      customer: custPhone,
+      pointsEarned,
+    };
+  };
+
   // Handle prepaid checkout - place order and pay in one step
   const handlePrepaidCheckout = async (
     payments: PrepaidPayment[],
@@ -3152,186 +3557,213 @@ export default function POSPage() {
 
     const isSessionCurrent = () => checkSessionCurrent(originContext);
 
-    const orderItems = cart.items.map(cartItemToOrderItem);
-    let paymentLines = payments
-      .filter((p) => p.amount > 0)
-      .map((p) => ({
-        method: p.method,
-        ...(p.payment_method_id !== undefined ? { payment_method_id: p.payment_method_id } : {}),
-        amount: p.amount,
-        ...(p.transaction_id !== undefined ? { transaction_id: p.transaction_id } : {}),
-      }));
-    if (walletAmount > 0) paymentLines.push({ method: 'wallet', amount: walletAmount });
-    const paymentCustomerId: string | number | null = cart.customerId ?? null;
-    const selectedTableForKot = cart.tableId
-      ? tables.find((tbl) => String(tbl.id) === String(cart.tableId))
-      : undefined;
-    const selectedCustomerForKot = cart.customer;
-    const receiptCustomer = cart.customer
-      ? { phone: cart.customer.phone, country_code: cart.customer.country_code }
-      : null;
-    let paymentFingerprint = JSON.stringify({
-      payments: paymentLines,
-      customer_id: paymentCustomerId,
-    });
-    const cartFingerprint = buildCurrentCartFingerprint(orderItems);
-    let storedAttempt: PrepaidAttempt | null;
-    try {
-      storedAttempt = readPrepaidAttempt(originUserId);
-    } catch (error) {
-      // An unreadable attempt cannot be safely replaced with a fresh key.
-      if (!(error instanceof OrderAttemptStorageError)) throw error;
-      if (isSessionCurrent()) {
-        reportOrderStorageFailure(t('processOrderFailed'), 'order.create', null, originContext);
-        setSubmitting(false);
-      }
-      return;
-    }
-    const existingAttempt =
-      storedAttempt &&
-      storedAttempt.userId === originUserId &&
-      doesAttemptMatchStore(storedAttempt, currentStoreId, initialStoreIdRef.current) &&
-      fingerprintsMatchAcrossScheduleToggle(storedAttempt.cartFingerprint, cartFingerprint) &&
-      storedAttempt.orderIdempotencyKey &&
-      storedAttempt.paymentIdempotencyKey
-        ? storedAttempt
-        : null;
-    const preservedPrepaidScheduledFor = existingAttempt
-      ? parseStoredAttemptScheduledFor(existingAttempt.cartFingerprint)
-      : undefined;
-    const savedPaymentRequest =
-      existingAttempt?.bill && existingAttempt.paymentFingerprint
-        ? parsePrepaidPaymentRequest(existingAttempt.paymentFingerprint)
-        : null;
-    if (existingAttempt?.bill && existingAttempt.paymentFingerprint && !savedPaymentRequest) {
-      if (isSessionCurrent()) {
-        reportOrderFailure({
-          code: 'request.outcome_unknown',
-          title: t('processOrderFailed'),
-          message: t('operationOutcomeUnknown'),
-          nextStep: t('operationCheckBeforeRetry'),
-          detail:
-            'The saved payment request could not be validated, so no replacement payment was submitted',
-          status: null,
-          operation: 'payment.create',
-          stage: 'recovery',
-          outcome: 'unknown',
-          reasonCode: 'request.outcome_unknown',
-          correlationId: existingAttempt.operationId,
-          originContext,
-        });
-        setSubmitting(false);
-      }
-      return;
-    }
-    if (savedPaymentRequest && existingAttempt) {
-      paymentLines = savedPaymentRequest.payments;
-      paymentFingerprint = existingAttempt.paymentFingerprint;
-    }
-    if (existingAttempt?.bill) {
-      const recoveryOperationId = existingAttempt.operationId || createOperationReference();
-      try {
-        const { data } = await api.get(`/bills/${existingAttempt.bill.id}`, {
-          headers: {
-            ...liveAuthHeadersFor(originContext),
-            ...operationHeaders(recoveryOperationId),
-          },
-        });
-        if (!isSessionCurrent()) return;
-        if (
-          data?.bill &&
-          resolveTerminalPrepaidBill(data.bill, originUserId, recoveryOperationId)
-        ) {
-          setSubmitting(false);
-          return;
-        }
-        if (!data?.bill || !['paid', 'partial', 'unpaid'].includes(data.bill.payment_status)) {
-          throw new Error('Bill status unavailable');
-        }
-      } catch (recoveryError) {
-        if (!isSessionCurrent()) return;
-        if (!(recoveryError as { response?: unknown } | null)?.response && recoveryOperationId) {
-          void captureClientOperationFailure({
-            operation: 'payment.create',
-            phase: 'recovery',
-            correlationId: recoveryOperationId,
-          });
-        }
-        reportOrderFailure({
-          code: 'request.outcome_unknown',
-          title: t('processOrderFailed'),
-          message: t('operationOutcomeUnknown'),
-          nextStep: t('operationCheckBeforeRetry'),
-          detail: 'The bill status could not be confirmed before retrying payment',
-          status: null,
-          operation: 'payment.create',
-          stage: 'recovery',
-          outcome: 'unknown',
-          reasonCode: 'request.outcome_unknown',
-          correlationId: recoveryOperationId,
-          originContext,
-        });
-        setSubmitting(false);
-        return;
-      }
-    }
-    if (!isSessionCurrent()) return;
-    const currentDiscount = savedPaymentRequest
-      ? existingAttempt?.discount || null
-      : discount && discount.value > 0
-        ? discount
-        : null;
-    const discountFingerprint = (value: PrepaidDiscount | null | undefined) =>
-      JSON.stringify(value ? { type: value.type, value: value.value, reason: value.reason } : null);
-    const discountChanged =
-      !!existingAttempt &&
-      !savedPaymentRequest &&
-      discountFingerprint(existingAttempt.discount) !== discountFingerprint(currentDiscount);
-    const retryDiscount = currentDiscount;
-    let attempt: PrepaidAttempt = existingAttempt
-      ? {
-          ...existingAttempt,
-          discount: retryDiscount,
-          bill: discountChanged ? undefined : existingAttempt.bill,
-          paymentFingerprint,
-          paymentIdempotencyKey:
-            savedPaymentRequest ||
-            (existingAttempt.paymentFingerprint === paymentFingerprint && !discountChanged)
-              ? existingAttempt.paymentIdempotencyKey
-              : newIdempotencyKey(),
-        }
-      : {
-          userId: originUserId || '',
-          cartFingerprint,
-          paymentFingerprint,
-          discount: discount && discount.value > 0 ? discount : null,
-          orderIdempotencyKey: newIdempotencyKey(),
-          paymentIdempotencyKey: newIdempotencyKey(),
-          operationId: createOperationReference() || undefined,
-        };
-    const operationId = attempt.operationId || createOperationReference();
-    if (operationId && attempt.operationId !== operationId) attempt = { ...attempt, operationId };
-    // Persist the keys before the first order mutation. The server replays the
-    // order response if this renderer loses the response or restarts.
-    if (!savePrepaidAttempt(attempt, originUserId)) {
-      if (!isSessionCurrent()) return;
-      reportOrderStorageFailure(
-        t('processOrderFailed'),
-        'order.create',
-        operationId || null,
-        originContext,
-      );
-      setSubmitting(false);
-      return;
-    }
     let orderData: { order: Order } | null = null;
     let billData: { bill: Bill } | null = null;
     let failureOperation = 'order.create';
     let failureStage = 'submission';
     let failureCorrelationId: string | null = null;
-    let committedOrder: Order | null = attempt.order || null;
+    let committedOrder: Order | null = null;
     let attemptedScheduledFor: string | undefined;
+    let attempt: PrepaidAttempt | null = null;
+
     try {
+      const orderItems = cart.items.map(cartItemToOrderItem);
+      let paymentLines = payments
+        .filter((p) => p.amount > 0)
+        .map((p) => ({
+          method: p.method,
+          ...(p.payment_method_id !== undefined ? { payment_method_id: p.payment_method_id } : {}),
+          amount: p.amount,
+          ...(p.transaction_id !== undefined ? { transaction_id: p.transaction_id } : {}),
+        }));
+      if (walletAmount > 0) paymentLines.push({ method: 'wallet', amount: walletAmount });
+      const paymentCustomerId: string | number | null = cart.customerId ?? null;
+      const selectedTableForKot = cart.tableId
+        ? tables.find((tbl) => String(tbl.id) === String(cart.tableId))
+        : undefined;
+      const selectedCustomerForKot = cart.customer;
+      const receiptCustomer = cart.customer
+        ? { phone: cart.customer.phone, country_code: cart.customer.country_code }
+        : null;
+      let paymentFingerprint = JSON.stringify({
+        payments: paymentLines,
+        customer_id: paymentCustomerId,
+      });
+      const cartFingerprint = buildCurrentCartFingerprint(orderItems);
+      let storedAttempt: PrepaidAttempt | null;
+      try {
+        storedAttempt = readPrepaidAttempt(originUserId);
+      } catch (error) {
+        // An unreadable attempt cannot be safely replaced with a fresh key.
+        if (!(error instanceof OrderAttemptStorageError)) throw error;
+        if (isSessionCurrent()) {
+          reportOrderStorageFailure(t('processOrderFailed'), 'order.create', null, originContext);
+        }
+        return;
+      }
+      const existingAttempt =
+        storedAttempt &&
+        storedAttempt.userId === originUserId &&
+        doesAttemptMatchStore(storedAttempt, currentStoreId, initialStoreIdRef.current) &&
+        fingerprintsMatchAcrossScheduleToggle(storedAttempt.cartFingerprint, cartFingerprint) &&
+        storedAttempt.orderIdempotencyKey &&
+        storedAttempt.paymentIdempotencyKey
+          ? storedAttempt
+          : null;
+      const preservedPrepaidScheduledFor = existingAttempt
+        ? parseStoredAttemptScheduledFor(existingAttempt.cartFingerprint)
+        : undefined;
+      const savedPaymentRequest =
+        existingAttempt?.bill && existingAttempt.paymentFingerprint
+          ? parsePrepaidPaymentRequest(existingAttempt.paymentFingerprint)
+          : null;
+      const legacyQuickCashRequest =
+        !savedPaymentRequest && existingAttempt?.bill && existingAttempt.paymentFingerprint
+          ? parseLegacyQuickCashPaymentRequest(existingAttempt.paymentFingerprint)
+          : null;
+      const hasReplayableRequest = Boolean(savedPaymentRequest || legacyQuickCashRequest);
+      if (existingAttempt?.bill && existingAttempt.paymentFingerprint && !hasReplayableRequest) {
+        if (isSessionCurrent()) {
+          reportOrderFailure({
+            code: 'request.outcome_unknown',
+            title: t('processOrderFailed'),
+            message: t('operationOutcomeUnknown'),
+            nextStep: t('operationCheckBeforeRetry'),
+            detail:
+              'The saved payment request could not be validated, so no replacement payment was submitted',
+            status: null,
+            operation: 'payment.create',
+            stage: 'recovery',
+            outcome: 'unknown',
+            reasonCode: 'request.outcome_unknown',
+            correlationId: existingAttempt.operationId,
+            originContext,
+          });
+        }
+        return;
+      }
+      if (savedPaymentRequest && existingAttempt) {
+        paymentLines = savedPaymentRequest.payments;
+        paymentFingerprint = existingAttempt.paymentFingerprint;
+      } else if (legacyQuickCashRequest && existingAttempt) {
+        paymentFingerprint = existingAttempt.paymentFingerprint;
+      }
+      if (existingAttempt?.bill) {
+        const recoveryOperationId = existingAttempt.operationId || createOperationReference();
+        try {
+          const { data } = await api.get(`/bills/${existingAttempt.bill.id}`, {
+            headers: {
+              ...liveAuthHeadersFor(originContext),
+              ...operationHeaders(recoveryOperationId),
+            },
+          });
+          if (!isSessionCurrent()) return;
+          if (
+            data?.bill &&
+            resolveTerminalPrepaidBill(data.bill, originUserId, recoveryOperationId)
+          ) {
+            return;
+          }
+          if (data?.bill?.payment_status === 'paid') {
+            const settled = await completeAlreadyPaidPrepaidAttempt({
+              attempt: existingAttempt,
+              paidBill: data.bill as Bill,
+              originUserId,
+              originContext,
+              cartFingerprint,
+              selectedTableForKot,
+              selectedCustomerForKot,
+              receiptCustomer,
+              closeModal: false,
+              showQuickToast: false,
+            });
+            if (settled) {
+              return {
+                bill: settled.bill,
+                customer: settled.customer,
+                pointsEarned: settled.pointsEarned,
+              };
+            }
+            return;
+          }
+          if (!data?.bill || !['partial', 'unpaid'].includes(data.bill.payment_status)) {
+            throw new Error('Bill status unavailable');
+          }
+        } catch (recoveryError) {
+          if (!isSessionCurrent()) return;
+          if (!(recoveryError as { response?: unknown } | null)?.response && recoveryOperationId) {
+            void captureClientOperationFailure({
+              operation: 'payment.create',
+              phase: 'recovery',
+              correlationId: recoveryOperationId,
+            });
+          }
+          reportOrderFailure({
+            code: 'request.outcome_unknown',
+            title: t('processOrderFailed'),
+            message: t('operationOutcomeUnknown'),
+            nextStep: t('operationCheckBeforeRetry'),
+            detail: 'The bill status could not be confirmed before retrying payment',
+            status: null,
+            operation: 'payment.create',
+            stage: 'recovery',
+            outcome: 'unknown',
+            reasonCode: 'request.outcome_unknown',
+            correlationId: recoveryOperationId,
+            originContext,
+          });
+          return;
+        }
+      }
+      if (!isSessionCurrent()) return;
+      const currentDiscount = hasReplayableRequest
+        ? existingAttempt?.discount || null
+        : discount && discount.value > 0
+          ? discount
+          : null;
+      const discountFingerprint = (value: PrepaidDiscount | null | undefined) =>
+        JSON.stringify(value ? { type: value.type, value: value.value, reason: value.reason } : null);
+      const discountChanged =
+        !!existingAttempt &&
+        !hasReplayableRequest &&
+        discountFingerprint(existingAttempt.discount) !== discountFingerprint(currentDiscount);
+      const retryDiscount = currentDiscount;
+      attempt = existingAttempt
+        ? {
+            ...existingAttempt,
+            discount: retryDiscount,
+            bill: discountChanged ? undefined : existingAttempt.bill,
+            paymentFingerprint,
+            paymentIdempotencyKey:
+              hasReplayableRequest ||
+              (existingAttempt.paymentFingerprint === paymentFingerprint && !discountChanged)
+                ? existingAttempt.paymentIdempotencyKey
+                : newIdempotencyKey(),
+          }
+        : {
+            userId: originUserId || '',
+            cartFingerprint,
+            paymentFingerprint,
+            discount: discount && discount.value > 0 ? discount : null,
+            orderIdempotencyKey: newIdempotencyKey(),
+            paymentIdempotencyKey: newIdempotencyKey(),
+            operationId: createOperationReference() || undefined,
+          };
+      const operationId = attempt.operationId || createOperationReference();
+      if (operationId && attempt.operationId !== operationId) attempt = { ...attempt, operationId };
+      // Persist the keys before the first order mutation. The server replays the
+      // order response if this renderer loses the response or restarts.
+      if (!savePrepaidAttempt(attempt, originUserId)) {
+        if (!isSessionCurrent()) return;
+        reportOrderStorageFailure(
+          t('processOrderFailed'),
+          'order.create',
+          operationId || null,
+          originContext,
+        );
+        return;
+      }
+      committedOrder = attempt.order || null;
       failureCorrelationId = operationId;
       if (operationId && attempt.operationId !== operationId) {
         attempt = { ...attempt, operationId };
@@ -3366,8 +3798,12 @@ export default function POSPage() {
               cart.orderType === 'delivery'
                 ? cart.deliveryCustomerName.trim() || undefined
                 : undefined,
+            delivery_customer_phone:
+              cart.orderType === 'delivery'
+                ? cart.deliveryCustomerPhone.trim() || undefined
+                : undefined,
             delivery_courier_name:
-              cart.orderType === 'delivery' && cart.deliveryMode === 'external'
+              cart.orderType === 'delivery'
                 ? cart.deliveryCourierName.trim() || undefined
                 : undefined,
             delivery_address:
@@ -3513,7 +3949,7 @@ export default function POSPage() {
         payments: paymentLines,
         customer_id: bill.customer_id ?? order.customer_id ?? null,
       };
-      const exactPaymentFingerprint = savedPaymentRequest
+      const exactPaymentFingerprint = hasReplayableRequest
         ? attempt.paymentFingerprint
         : JSON.stringify(paymentRequest);
       if (attempt.paymentFingerprint !== exactPaymentFingerprint || !attempt.bill) {
@@ -3528,13 +3964,30 @@ export default function POSPage() {
       // makes a lost response safe to retry without creating a second order.
       failureOperation = 'payment.create';
       failureStage = 'payment_submission';
-      const paymentResponse = await api.post(`/bills/${bill.id}/payments`, paymentRequest, {
-        headers: {
-          ...liveAuthHeadersFor(originContext),
-          'Idempotency-Key': attempt.paymentIdempotencyKey,
-          ...operationHeaders(operationId),
-        },
-      });
+      const paymentResponse = legacyQuickCashRequest
+        ? await api.post(
+            `/bills/${bill.id}/payment`,
+            {
+              method: 'cash',
+              ...(legacyQuickCashRequest.customer_id != null
+                ? { customer_id: legacyQuickCashRequest.customer_id }
+                : {}),
+            },
+            {
+              headers: {
+                ...liveAuthHeadersFor(originContext),
+                'Idempotency-Key': attempt.paymentIdempotencyKey,
+                ...operationHeaders(operationId),
+              },
+            },
+          )
+        : await api.post(`/bills/${bill.id}/payments`, paymentRequest, {
+            headers: {
+              ...liveAuthHeadersFor(originContext),
+              'Idempotency-Key': attempt.paymentIdempotencyKey,
+              ...operationHeaders(operationId),
+            },
+          });
       const paidBill: Bill = paymentResponse.data?.bill || bill;
       const pointsEarned =
         paymentResponse.data?.loyaltyPointsEarned > 0
@@ -3812,7 +4265,7 @@ export default function POSPage() {
             }
           }
         }
-        if (failureOperation === 'payment.create' && attempt.bill) {
+        if (failureOperation === 'payment.create' && attempt?.bill) {
           const failure = classifyOrderRequestFailure(error, {
             operation: 'payment.create',
             correlationId: failureCorrelationId || '',
@@ -3842,10 +4295,7 @@ export default function POSPage() {
         );
       }
     } finally {
-      if (isSessionCurrent() && activeSubmissionTokenRef.current === submissionToken) {
-        setSubmitting(false);
-        activeSubmissionTokenRef.current = null;
-      }
+      releaseSubmissionTokens(submissionToken, isSessionCurrent);
     }
   };
 
@@ -3916,8 +4366,136 @@ export default function POSPage() {
   };
 
   const handleQuickCashPay = async () => {
-    if (submitting || pendingOrder || !canQuickCashPay) return;
+    if (
+      submitting ||
+      pendingOrder ||
+      !canQuickCashPay ||
+      activeSubmissionTokenRef.current ||
+      prepaidSubmissionTokenRef.current ||
+      deliveryQuickCashConfirmOpenRef.current
+    ) {
+      return;
+    }
     if (!validateOrderPreflight()) return;
+
+    const initialCartFingerprint = buildCurrentCartFingerprint();
+    const initialOriginContext = readLiveSupportContext();
+    try {
+      const storedPostpaid = readPostpaidAttempt(initialOriginContext.userId);
+      if (
+        storedPostpaid &&
+        storedPostpaid.userId === initialOriginContext.userId &&
+        doesAttemptMatchStore(
+          storedPostpaid,
+          initialOriginContext.storeId,
+          initialStoreIdRef.current,
+        ) &&
+        fingerprintsMatchCartAttempt(storedPostpaid.fingerprint, initialCartFingerprint)
+      ) {
+        const completedOrder = storedPostpaid.order;
+        reportOrderFailure({
+          code: completedOrder ? 'order.retry_state.cleanup_failed' : 'order.retry_state.pending',
+          title: completedOrder
+            ? t('orderPlaced', { number: completedOrder.order_number })
+            : t('placeOrderFailed'),
+          message: completedOrder ? t('saleCompleteCleanupFailed') : t('operationOutcomeUnknown'),
+          nextStep: completedOrder
+            ? t('saleCompleteCheckOrders')
+            : t('operationCheckBeforeRetry'),
+          detail: completedOrder
+            ? 'A matching deferred order attempt already has a confirmed order'
+            : 'A matching deferred order attempt is unresolved and cannot be replaced with quick cash pay',
+          status: null,
+          operation: 'order.create',
+          stage: completedOrder ? 'cleanup' : 'retry_state',
+          outcome: completedOrder ? 'applied' : 'unknown',
+          reasonCode: completedOrder
+            ? 'order.retry_state.cleanup_failed'
+            : 'order.retry_state.pending',
+          correlationId: storedPostpaid.operationId,
+          originContext: initialOriginContext,
+        });
+        return;
+      }
+    } catch {
+      // Storage errors are reported below when persisting the prepaid attempt.
+    }
+
+    if (cart.orderType === 'delivery') {
+      const zones = activeDeliveryZones(useDeliveryZonesStore.getState().zones);
+      const selectedZone = cart.deliveryZoneId
+        ? zones.find((z) => z.id === cart.deliveryZoneId)
+        : null;
+      const applicableCharges = chargesForOrderType(
+        useChargesStore.getState().charges,
+        cart.orderType,
+      );
+      const appliedCharges = calculateAppliedCharges({
+        definitions: applicableCharges,
+        orderType: cart.orderType,
+        subtotal: cart.subtotal(),
+        discountAmount: 0,
+        waivedIds: cart.waivedChargeIds,
+        optedInIds: cart.optedInChargeIds,
+        currencyDecimals: getCurrencyFractionDigits(currentTenant?.currency || ''),
+      });
+      const chargeTotal = appliedCharges.reduce(
+        (sum, charge) => sum + (charge.waived ? 0 : charge.amount),
+        0,
+      );
+      const localEstimatedTotal =
+        cart.subtotal() + chargeTotal + (selectedZone ? selectedZone.price : 0);
+      deliveryQuickCashConfirmOpenRef.current = true;
+      let confirmed = false;
+      try {
+        let estimatedTotal = localEstimatedTotal;
+        try {
+          const previewPayload = buildTaxPreviewPayload(cart.items, cart.customerId, undefined, null, {
+            orderType: cart.orderType,
+            onlinePlatform: cart.onlinePlatform,
+            deliveryZoneId: selectedZone?.id ?? null,
+            waivedChargeIds: Array.from(cart.waivedChargeIds),
+            optedInChargeIds: Array.from(cart.optedInChargeIds),
+          });
+          const { data: previewData } = await api.post('/tax/preview', previewPayload, {
+            headers: liveAuthHeadersFor(initialOriginContext),
+          });
+          if (!checkSessionCurrent(initialOriginContext)) return;
+          if (buildCartFingerprint(useCartStore.getState()) !== initialCartFingerprint) {
+            toast.error(t('deliveryQuickCashCartChanged'));
+            return;
+          }
+          const serverTotal = Number(previewData?.summary?.total);
+          if (Number.isFinite(serverTotal) && serverTotal >= 0) {
+            estimatedTotal = serverTotal;
+          }
+        } catch {
+          if (!checkSessionCurrent(initialOriginContext)) return;
+          if (buildCartFingerprint(useCartStore.getState()) !== initialCartFingerprint) {
+            toast.error(t('deliveryQuickCashCartChanged'));
+            return;
+          }
+        }
+        confirmed = await confirm(
+          `${t('deliveryQuickCashConfirmBody', {
+            amount: currencyFmt(estimatedTotal),
+            method: t('methodCash'),
+          })}\n\n${t('earlyPaymentCompletionNote')}`,
+          {
+            title: t('deliveryQuickCashConfirmTitle'),
+            confirmLabel: t('deliveryQuickCashConfirmAction'),
+          },
+        );
+      } finally {
+        deliveryQuickCashConfirmOpenRef.current = false;
+      }
+      if (!confirmed) return;
+      if (!checkSessionCurrent(initialOriginContext)) return;
+      if (buildCartFingerprint(useCartStore.getState()) !== initialCartFingerprint) {
+        toast.error(t('deliveryQuickCashCartChanged'));
+        return;
+      }
+    }
 
     setSubmitting(true);
     const originContext = readLiveSupportContext();
@@ -3936,77 +4514,174 @@ export default function POSPage() {
       ? { phone: cart.customer.phone, country_code: cart.customer.country_code }
       : null;
 
-    let storedAttempt: PrepaidAttempt | null;
-    try {
-      storedAttempt = readPrepaidAttempt(originUserId);
-    } catch (error) {
-      if (!(error instanceof OrderAttemptStorageError)) throw error;
-      if (isSessionCurrent()) {
-        reportOrderStorageFailure(t('processOrderFailed'), 'order.create', null, originContext);
-        setSubmitting(false);
-        activeSubmissionTokenRef.current = null;
-      }
-      return;
-    }
-
-    const existingAttempt =
-      storedAttempt &&
-      storedAttempt.userId === originUserId &&
-      doesAttemptMatchStore(storedAttempt, currentStoreId, initialStoreIdRef.current) &&
-      fingerprintsMatchAcrossScheduleToggle(storedAttempt.cartFingerprint, cartFingerprint) &&
-      storedAttempt.orderIdempotencyKey &&
-      storedAttempt.paymentIdempotencyKey
-        ? storedAttempt
-        : null;
-
-    const paymentFingerprint = JSON.stringify({
-      payments: [{ method: 'cash', amount: null }],
-      customer_id: cart.customerId ?? null,
-    });
-
-    let attempt: PrepaidAttempt = existingAttempt
-      ? {
-          ...existingAttempt,
-          paymentFingerprint,
-          paymentIdempotencyKey:
-            existingAttempt.paymentFingerprint === paymentFingerprint
-              ? existingAttempt.paymentIdempotencyKey
-              : newIdempotencyKey(),
-        }
-      : {
-          userId: originUserId || '',
-          cartFingerprint,
-          paymentFingerprint,
-          discount: null,
-          orderIdempotencyKey: newIdempotencyKey(),
-          paymentIdempotencyKey: newIdempotencyKey(),
-          operationId: createOperationReference() || undefined,
-        };
-
-    const operationId = attempt.operationId || createOperationReference();
-    if (operationId && attempt.operationId !== operationId) {
-      attempt = { ...attempt, operationId };
-    }
-    if (!savePrepaidAttempt(attempt, originUserId)) {
-      if (isSessionCurrent()) {
-        reportOrderStorageFailure(
-          t('processOrderFailed'),
-          'order.create',
-          operationId || null,
-          originContext,
-        );
-        setSubmitting(false);
-        activeSubmissionTokenRef.current = null;
-      }
-      return;
-    }
-
     let failureOperation = 'order.create';
     let failureStage = 'submission';
-    let committedOrder: Order | null = attempt.order || null;
-    let committedBill: Bill | null = attempt.bill || null;
+    let committedOrder: Order | null = null;
+    let committedBill: Bill | null = null;
+    let attempt: PrepaidAttempt | null = null;
+    let operationId: string | null = null;
 
     try {
+      let storedAttempt: PrepaidAttempt | null;
+      try {
+        storedAttempt = readPrepaidAttempt(originUserId);
+      } catch (error) {
+        if (!(error instanceof OrderAttemptStorageError)) throw error;
+        if (isSessionCurrent()) {
+          reportOrderStorageFailure(t('processOrderFailed'), 'order.create', null, originContext);
+        }
+        return;
+      }
+
+      const existingAttempt =
+        storedAttempt &&
+        storedAttempt.userId === originUserId &&
+        doesAttemptMatchStore(storedAttempt, currentStoreId, initialStoreIdRef.current) &&
+        fingerprintsMatchAcrossScheduleToggle(storedAttempt.cartFingerprint, cartFingerprint) &&
+        storedAttempt.orderIdempotencyKey &&
+        storedAttempt.paymentIdempotencyKey
+          ? storedAttempt
+          : null;
+
+      if (existingAttempt?.discount && !existingAttempt.bill) {
+        setPrepaidModalAttempt(existingAttempt);
+        setShowPrepaidCheckout(true);
+        return;
+      }
+
+      attempt = existingAttempt
+        ? { ...existingAttempt }
+        : {
+            userId: originUserId || '',
+            cartFingerprint,
+            paymentFingerprint: '',
+            discount: null,
+            orderIdempotencyKey: newIdempotencyKey(),
+            paymentIdempotencyKey: newIdempotencyKey(),
+            operationId: createOperationReference() || undefined,
+          };
+
+      operationId = attempt.operationId || createOperationReference() || null;
+      if (operationId && attempt.operationId !== operationId) {
+        attempt = { ...attempt, operationId };
+      }
+      if (!savePrepaidAttempt(attempt, originUserId)) {
+        if (isSessionCurrent()) {
+          reportOrderStorageFailure(
+            t('processOrderFailed'),
+            'order.create',
+            operationId || null,
+            originContext,
+          );
+        }
+        return;
+      }
+
+      committedOrder = attempt.order || null;
+      committedBill = attempt.bill || null;
+
+      if (existingAttempt?.bill) {
+        failureOperation = 'payment.create';
+        failureStage = 'recovery';
+        let freshBill: Bill;
+        try {
+          const { data } = await api.get(`/bills/${existingAttempt.bill.id}`, {
+            headers: {
+              ...liveAuthHeadersFor(originContext),
+              ...operationHeaders(operationId || undefined),
+            },
+          });
+          if (!isSessionCurrent()) return;
+          if (!data?.bill) throw new Error('Bill status unavailable');
+          freshBill = data.bill as Bill;
+        } catch (recoveryError) {
+          if (!isSessionCurrent()) return;
+          if (!(recoveryError as { response?: unknown } | null)?.response && operationId) {
+            void captureClientOperationFailure({
+              operation: 'payment.create',
+              phase: 'recovery',
+              correlationId: operationId,
+            });
+          }
+          const recovery = {
+            message: t('operationOutcomeUnknown'),
+            statusChecked: false,
+            details: {
+              operation: 'payment.create',
+              stage: 'recovery',
+              outcome: 'unknown',
+              reasonCode: 'request.outcome_unknown',
+              correlationId: operationId,
+              httpStatus: null,
+            },
+          };
+          prepaidRecoveryRef.current = recovery;
+          setPrepaidRecovery(recovery);
+          setPrepaidModalAttempt(attempt);
+          setShowPrepaidCheckout(true);
+          return;
+        }
+        if (resolveTerminalPrepaidBill(freshBill, originUserId, operationId)) {
+          setShowPrepaidCheckout(true);
+          return;
+        }
+        if (freshBill.payment_status === 'paid') {
+          await completeAlreadyPaidPrepaidAttempt({
+            attempt,
+            paidBill: freshBill,
+            originUserId,
+            originContext,
+            cartFingerprint,
+            selectedTableForKot,
+            selectedCustomerForKot,
+            receiptCustomer,
+            closeModal: false,
+            showQuickToast: true,
+          });
+          return;
+        }
+        if (!['partial', 'unpaid'].includes(freshBill.payment_status)) {
+          const recovery = {
+            message: t('operationOutcomeUnknown'),
+            statusChecked: false,
+            details: {
+              operation: 'payment.create',
+              stage: 'recovery',
+              outcome: 'unknown',
+              reasonCode: 'request.outcome_unknown',
+              correlationId: operationId,
+              httpStatus: null,
+            },
+          };
+          prepaidRecoveryRef.current = recovery;
+          setPrepaidRecovery(recovery);
+          setPrepaidModalAttempt(attempt);
+          setShowPrepaidCheckout(true);
+          return;
+        }
+        if (existingAttempt.paymentFingerprint) {
+          // Never rotate an unresolved payment idempotency key or overwrite a prior modal payment.
+          const recovery = {
+            message: t('paymentStatusUnconfirmed'),
+            statusChecked: true,
+            details: {
+              operation: 'payment.create',
+              stage: 'recovery',
+              outcome: 'unknown',
+              reasonCode: 'request.outcome_unknown',
+              correlationId: operationId,
+              httpStatus: null,
+            },
+          };
+          prepaidRecoveryRef.current = recovery;
+          setPrepaidRecovery(recovery);
+          setPrepaidModalAttempt(attempt);
+          setShowPrepaidCheckout(true);
+          return;
+        }
+        committedBill = freshBill;
+      }
+
       let order = committedOrder;
       if (!order) {
         const resolvedScheduledFor = resolveRetryScheduledFor({
@@ -4031,8 +4706,12 @@ export default function POSPage() {
               cart.orderType === 'delivery'
                 ? cart.deliveryCustomerName.trim() || undefined
                 : undefined,
+            delivery_customer_phone:
+              cart.orderType === 'delivery'
+                ? cart.deliveryCustomerPhone.trim() || undefined
+                : undefined,
             delivery_courier_name:
-              cart.orderType === 'delivery' && cart.deliveryMode === 'external'
+              cart.orderType === 'delivery'
                 ? cart.deliveryCourierName.trim() || undefined
                 : undefined,
             delivery_address:
@@ -4055,13 +4734,14 @@ export default function POSPage() {
             headers: {
               ...liveAuthHeadersFor(originContext),
               'Idempotency-Key': attempt.orderIdempotencyKey,
-              ...operationHeaders(operationId),
+              ...operationHeaders(operationId || undefined),
             },
           },
         );
         order = data.order as Order;
         committedOrder = order;
-        requirePrepaidAttemptSaved({ ...attempt, order }, originUserId);
+        attempt = { ...attempt, order };
+        requirePrepaidAttemptSaved(attempt, originUserId);
         if (!isSessionCurrent()) {
           if (buildCartFingerprint(useCartStore.getState()) === cartFingerprint) {
             useCartStore.getState().clearCart();
@@ -4079,7 +4759,7 @@ export default function POSPage() {
           {
             headers: {
               ...liveAuthHeadersFor(originContext),
-              ...operationHeaders(operationId),
+              ...operationHeaders(operationId || undefined),
             },
           },
         );
@@ -4094,20 +4774,46 @@ export default function POSPage() {
         }
       }
 
+      if (committedBill.payment_status === 'paid') {
+        await completeAlreadyPaidPrepaidAttempt({
+          attempt: { ...attempt, order, bill: committedBill },
+          paidBill: committedBill,
+          originUserId,
+          originContext,
+          cartFingerprint,
+          selectedTableForKot,
+          selectedCustomerForKot,
+          receiptCustomer,
+          closeModal: false,
+          showQuickToast: true,
+        });
+        return;
+      }
+
       failureOperation = 'payment.create';
       failureStage = 'payment_submission';
       const customerIdForPayment = committedBill.customer_id ?? order.customer_id ?? null;
+      const rawBalance = Number(committedBill.balance ?? committedBill.total ?? 0);
+      const cashAmount = Number.isFinite(rawBalance) && rawBalance > 0 ? rawBalance : 0;
+      const paymentRequest: PrepaidPaymentRequest = {
+        payments: [{ method: 'cash', amount: cashAmount }],
+        customer_id: customerIdForPayment,
+      };
+      attempt = {
+        ...attempt,
+        order,
+        bill: committedBill,
+        paymentFingerprint: JSON.stringify(paymentRequest),
+      };
+      requirePrepaidAttemptSaved(attempt, originUserId);
       const paymentResponse = await api.post(
-        `/bills/${committedBill.id}/payment`,
-        {
-          method: 'cash',
-          ...(customerIdForPayment != null ? { customer_id: customerIdForPayment } : {}),
-        },
+        `/bills/${committedBill.id}/payments`,
+        paymentRequest,
         {
           headers: {
             ...liveAuthHeadersFor(originContext),
             'Idempotency-Key': attempt.paymentIdempotencyKey,
-            ...operationHeaders(operationId),
+            ...operationHeaders(operationId || undefined),
           },
         },
       );
@@ -4230,25 +4936,45 @@ export default function POSPage() {
           originContext,
         );
       }
-      setPrepaidModalAttempt(attempt);
+      if (failureOperation === 'payment.create' && committedBill && attempt?.paymentFingerprint) {
+        const recovery = {
+          message: t('operationOutcomeUnknown'),
+          statusChecked: false,
+          details: {
+            operation: 'payment.create',
+            stage: failureStage,
+            outcome: 'unknown',
+            reasonCode: 'request.outcome_unknown',
+            correlationId: operationId,
+            httpStatus:
+              (error as { response?: { status?: number } } | null)?.response?.status ?? null,
+          },
+        };
+        prepaidRecoveryRef.current = recovery;
+        setPrepaidRecovery(recovery);
+      }
+      if (attempt) setPrepaidModalAttempt(attempt);
       setShowPrepaidCheckout(true);
     } finally {
-      if (isSessionCurrent() && activeSubmissionTokenRef.current === submissionToken) {
-        setSubmitting(false);
-        activeSubmissionTokenRef.current = null;
-      }
+      releaseSubmissionTokens(submissionToken, isSessionCurrent);
     }
   };
 
   const handleQuickCashTablePay = async (order: Order) => {
     if (quickPayingTable || !tenantCan(currentTenant, 'payments.take')) return;
+    const orderBills = getOrderBills(order);
+    const payableBill =
+      orderBills.find((b) => isBillPayableForCheckout(b) && !b.split_group_id) ?? null;
+    if (orderBills.length > 0 && !payableBill) return;
     setQuickPayingTable(true);
     const originContext = readLiveSupportContext();
     try {
       const result = await quickPayExistingOrderWithCash({
         orderId: order.id,
-        existingBill: order.bill,
+        existingBill: payableBill,
+        expectedBalance: Number(order.bill?.balance ?? order.total),
         customerId: order.customer_id,
+        userId: user?.id,
         headers: liveAuthHeadersFor(originContext),
       });
       if (!checkSessionCurrent(originContext)) return;
@@ -4647,7 +5373,8 @@ export default function POSPage() {
     tables,
     currency,
     submitting,
-    onPlaceOrder: handlePlaceOrder,
+    onPlaceOrder: () => void handlePlaceOrder(),
+    onPlaceDeliveryUnpaid: () => void handlePlaceOrder({ payOnDelivery: true }),
     onQuickCashPay: handleQuickCashPay,
     canQuickCashPay,
     onSendToPayment: handleSendToPayment,
@@ -4661,6 +5388,8 @@ export default function POSPage() {
     storeTimezone,
     deliveryCustomerNameError,
     onClearDeliveryCustomerNameError: () => setDeliveryCustomerNameError(false),
+    deliveryCustomerPhoneError,
+    onClearDeliveryCustomerPhoneError: () => setDeliveryCustomerPhoneError(false),
     deliveryCourierNameError,
     onClearDeliveryCourierNameError: () => setDeliveryCourierNameError(false),
     onCancelExistingOrderMode: () => {
@@ -5652,12 +6381,30 @@ export default function POSPage() {
           discountCommitted={Boolean(prepaidModalAttempt?.bill)}
           orderCommitted={Boolean(prepaidModalAttempt?.order || prepaidModalAttempt?.bill)}
           recovery={prepaidRecovery}
+          hasSavedPaymentRequest={Boolean(
+            prepaidModalAttempt?.bill &&
+              prepaidModalAttempt?.paymentFingerprint &&
+              (parsePrepaidPaymentRequest(prepaidModalAttempt.paymentFingerprint) ||
+                parseLegacyQuickCashPaymentRequest(prepaidModalAttempt.paymentFingerprint)),
+          )}
           failure={prepaidFailure}
           onRegisterDismissHandler={registerPrepaidModalDismiss}
           onPrintBill={handleModalPrintBill}
           reservePrintWindow={reserveModalPrintWindow}
           autoPrefillCash={autoPrefillCash}
           quickReturnAfterPayment={quickReturnAfterPayment}
+          onDeferDeliveryPayment={() => {
+            if (
+              activeSubmissionTokenRef.current ||
+              prepaidSubmissionTokenRef.current ||
+              prepaidRecoveryRef.current ||
+              prepaidModalAttempt
+            ) {
+              return;
+            }
+            closePrepaidCheckoutModal();
+            void handlePlaceOrder({ payOnDelivery: true });
+          }}
           onCheckRecovery={async () => {
             const originContext = readLiveSupportContext();
             try {
@@ -5683,9 +6430,30 @@ export default function POSPage() {
                 ) {
                   return;
                 }
+                if (data?.bill?.payment_status === 'paid') {
+                  const selectedTableForKot = cart.tableId
+                    ? tables.find((tbl) => String(tbl.id) === String(cart.tableId))
+                    : undefined;
+                  const receiptCustomer = cart.customer
+                    ? { phone: cart.customer.phone, country_code: cart.customer.country_code }
+                    : null;
+                  await completeAlreadyPaidPrepaidAttempt({
+                    attempt,
+                    paidBill: data.bill as Bill,
+                    originUserId: originContext.userId,
+                    originContext,
+                    cartFingerprint: attempt.cartFingerprint,
+                    selectedTableForKot,
+                    selectedCustomerForKot: cart.customer,
+                    receiptCustomer,
+                    closeModal: true,
+                    showQuickToast: true,
+                  });
+                  return;
+                }
                 if (
                   !data?.bill ||
-                  !['paid', 'partial', 'unpaid'].includes(data.bill.payment_status)
+                  !['partial', 'unpaid'].includes(data.bill.payment_status)
                 ) {
                   throw new Error('Bill status unavailable');
                 }
@@ -5741,7 +6509,7 @@ export default function POSPage() {
                 setPrepaidRecovery(recovery);
               })
               .finally(() => {
-                if (prepaidSubmissionTokenRef.current === submissionToken) {
+                if (submissionToken && prepaidSubmissionTokenRef.current === submissionToken) {
                   prepaidSubmissionTokenRef.current = null;
                 }
                 if (!checkSessionCurrent(originContext)) return;

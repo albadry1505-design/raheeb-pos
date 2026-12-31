@@ -112,11 +112,13 @@ interface Props {
     };
   } | null;
   onCheckRecovery?: () => Promise<void>;
+  hasSavedPaymentRequest?: boolean;
   onRegisterDismissHandler?: (handler?: () => boolean) => void;
   onPrintBill?: (bill: Bill, reservedWindow?: Window | null) => Promise<void> | void;
   reservePrintWindow?: () => Window | null | undefined;
   autoPrefillCash?: boolean;
   quickReturnAfterPayment?: boolean;
+  onDeferDeliveryPayment?: () => void;
   onClose: () => void;
   onConfirm: (
     payments: PrepaidPayment[],
@@ -166,11 +168,13 @@ export default function PrepaidCheckoutModal({
   recovery = null,
   failure = null,
   onCheckRecovery,
+  hasSavedPaymentRequest = false,
   onRegisterDismissHandler,
   onPrintBill,
   reservePrintWindow,
   autoPrefillCash = false,
   quickReturnAfterPayment = false,
+  onDeferDeliveryPayment,
   onClose,
   onConfirm,
 }: Props) {
@@ -213,6 +217,7 @@ export default function PrepaidCheckoutModal({
   const doneButtonRef = useRef<HTMLButtonElement>(null);
   const inFlightRef = useRef(false);
   const lastSubmissionRef = useRef<[PrepaidPayment[], number, PrepaidDiscount | null] | null>(null);
+  const [hasLastSubmission, setHasLastSubmission] = useState(false);
   const locked = processing || Boolean(recovery);
   const [customMethods, setCustomMethods] = useState<CustomPaymentMethod[]>([]);
   const [cardTransactionIdRequired, setCardTransactionIdRequired] = useState(
@@ -888,6 +893,7 @@ export default function PrepaidCheckoutModal({
       finalDiscount,
     ];
     lastSubmissionRef.current = submission;
+    setHasLastSubmission(true);
     Promise.resolve(onConfirm(...submission))
       .then((result) => {
         if (result) recordSettledSuccess(result);
@@ -1028,9 +1034,12 @@ export default function PrepaidCheckoutModal({
     }
   };
 
+  const canReplayRecovery = hasLastSubmission || Boolean(hasSavedPaymentRequest);
+
   const confirmDisabled =
     processing ||
     Boolean(failure?.terminal) ||
+    (Boolean(recovery?.statusChecked) && !canReplayRecovery) ||
     (!recovery &&
       (taxLoading ||
         !preview ||
@@ -1064,10 +1073,12 @@ export default function PrepaidCheckoutModal({
         inFlightRef.current = false;
         setProcessing(false);
       });
-    } else if (recovery && lastSubmissionRef.current) {
+    } else if (recovery && canReplayRecovery) {
+      const replayArgs: [PrepaidPayment[], number, PrepaidDiscount | null] =
+        lastSubmissionRef.current ?? [[], 0, initialDiscount ?? null];
       inFlightRef.current = true;
       setProcessing(true);
-      Promise.resolve(onConfirm(...lastSubmissionRef.current))
+      Promise.resolve(onConfirm(...replayArgs))
         .then((result) => {
           if (result) recordSettledSuccess(result);
         })
@@ -1075,6 +1086,8 @@ export default function PrepaidCheckoutModal({
           inFlightRef.current = false;
           setProcessing(false);
         });
+    } else if (recovery) {
+      return;
     } else {
       handleConfirm();
     }
@@ -1535,9 +1548,7 @@ export default function PrepaidCheckoutModal({
     ...(checkoutCustomerLabel
       ? [{ key: 'customer', label: checkoutCustomerLabel, variant: 'customer' as const }]
       : []),
-    ...(cart.orderType === 'delivery' &&
-    cart.deliveryMode === 'external' &&
-    cart.deliveryCourierName.trim()
+    ...(cart.orderType === 'delivery' && cart.deliveryCourierName.trim()
       ? [
           {
             key: 'courier',
@@ -2343,6 +2354,38 @@ export default function PrepaidCheckoutModal({
               >
                 {confirmLabel}
               </Button>
+              {cart.orderType === 'delivery' && (
+                <p
+                  data-testid="prepaid-delivery-early-completion-note"
+                  className="mt-1.5 text-center text-[11px] leading-snug text-muted-foreground"
+                >
+                  {t('earlyPaymentCompletionNote')}
+                </p>
+              )}
+              {cart.orderType === 'delivery' &&
+                !orderCommitted &&
+                !locked &&
+                !discountCommitted &&
+                (!failure || failure.details.outcome === 'not_applied') &&
+                !(parseFloat(discountValue) > 0) &&
+                !(parseFloat(walletAmount) > 0) &&
+                !payments.some((p) => (p.transaction_id ?? '').trim().length > 0) &&
+                onDeferDeliveryPayment && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    data-testid="prepaid-defer-delivery-btn"
+                    onClick={() => {
+                      if (inFlightRef.current || locked || orderCommitted || discountCommitted) {
+                        return;
+                      }
+                      onDeferDeliveryPayment();
+                    }}
+                    className="mt-2 h-10 w-full shrink-0 rounded-xl text-sm font-medium"
+                  >
+                    {t('deferDeliveryPaymentButton')}
+                  </Button>
+                )}
             </CheckoutPaymentStation>
           </div>
         </div>

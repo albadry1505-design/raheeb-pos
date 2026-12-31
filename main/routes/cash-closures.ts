@@ -299,7 +299,7 @@ function activeOpeningFloatCents(
       `
     SELECT COUNT(*) AS cnt, COALESCE(SUM(amount_cents), 0) AS total_cents
     FROM cash_drawer_movements
-    WHERE business_date = ? AND business_day_id IS NULL AND movement_type = 'opening_float' AND voided_at IS NULL
+    WHERE business_date = ? AND movement_type = 'opening_float' AND voided_at IS NULL
   `,
     )
     .get(businessDate) as { cnt: number; total_cents: number } | undefined;
@@ -408,7 +408,7 @@ export function computeDayAggregates(
     db,
     start,
     end,
-    listCashDrawerMovements(db, businessDate, false, true),
+    listCashDrawerMovements(db, businessDate, false, false),
     null,
   );
 }
@@ -1602,8 +1602,9 @@ router.post('/', requirePermission('cash.day-close'), (req: Request, res: Respon
       }
 
       const createdAt = now();
+      let insertedClosureId: number;
       try {
-        db.prepare(
+        const insertResult = db.prepare(
           `
           INSERT INTO cash_closures (
             scope, business_date, period_start, period_end,
@@ -1648,6 +1649,7 @@ router.post('/', requirePermission('cash.day-close'), (req: Request, res: Respon
           notes,
           createdAt,
         );
+        insertedClosureId = Number(insertResult.lastInsertRowid);
       } catch (err: any) {
         // Race: another writer slipped through between the SELECT and this
         // INSERT — the partial index turns this into a clean 409.
@@ -1658,13 +1660,7 @@ router.post('/', requirePermission('cash.day-close'), (req: Request, res: Respon
         throw err;
       }
 
-      const id = Number(
-        (
-          db
-            .prepare(`SELECT id FROM cash_closures WHERE business_date = ? AND scope = 'day'`)
-            .get(businessDate) as { id: number }
-        ).id,
-      );
+      const id = insertedClosureId;
 
       claimedZReport = null;
       if (typeof whatsapp.claimDayCloseZReportAttempt === 'function') {

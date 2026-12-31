@@ -557,6 +557,7 @@ async function main() {
       body: {
         type: 'delivery',
         delivery_customer_name: 'Lifecycle Delivery Customer',
+        delivery_customer_phone: '01012345678',
         delivery_charge: 25,
         items: [
           { product_id: 'prod-untrack', quantity: 1 },

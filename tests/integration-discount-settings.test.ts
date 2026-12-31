@@ -263,6 +263,29 @@ async function main() {
       assertEqual(res.data.discount_max_amount, 200, 'max amount is 200');
     }
 
+    // ── Test 5: partial PUT preserves omitted discount_requires_approval ──
+    console.log('\n5. PUT /api/settings/discount — partial update preserves approval flag');
+    {
+      const partialRes = await request(baseUrl, '/api/settings/discount', {
+        method: 'PUT',
+        body: JSON.stringify({ discount_max_percentage: 20 }),
+      });
+      assertEqual(partialRes.status, 200, 'partial PUT returns 200');
+      assertEqual(partialRes.data.discount_max_percentage, 20, 'max percentage updated to 20');
+      assertEqual(
+        partialRes.data.discount_requires_approval,
+        true,
+        'omitted discount_requires_approval remains true',
+      );
+      const afterPartial = await request(baseUrl, '/api/settings/discount');
+      assertEqual(afterPartial.status, 200, 'GET after partial PUT returns 200');
+      assertEqual(
+        afterPartial.data.discount_requires_approval,
+        true,
+        'persisted discount_requires_approval remains true after partial PUT',
+      );
+    }
+
     // Reset for next tests
     await request(baseUrl, '/api/settings/discount', {
       method: 'PUT',

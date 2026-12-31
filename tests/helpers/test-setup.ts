@@ -265,6 +265,16 @@ function seedOwnerUser(db: any): {
   return { userId, token, authHeader: { Authorization: `Bearer ${token}` } };
 }
 
+function seedOpenPos(db: any, userId: string) {
+  const openedAt = now();
+  const day = db.prepare(
+    'INSERT INTO business_days (day_number, opened_by, opened_at) VALUES (1, ?, ?)',
+  ).run(userId, openedAt);
+  db.prepare(
+    "INSERT INTO cash_sessions (opened_by, opened_at, opening_float_cents, status, business_day_id) VALUES (?, ?, 0, 'open', ?)",
+  ).run(userId, openedAt, day.lastInsertRowid);
+}
+
 function seedManagerUser(db: any): {
   userId: string;
   token: string;
@@ -578,6 +588,7 @@ module.exports = {
 
   // Seed data
   seedOwnerUser,
+  seedOpenPos,
   seedManagerUser,
   seedCategory,
   seedProduct,

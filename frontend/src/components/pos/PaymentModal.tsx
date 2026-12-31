@@ -31,7 +31,6 @@ import {
   MAX_CHECKS as MAX_EQUAL_SHARE_PAYERS,
 } from '@/components/pos/SplitCheckModal';
 import { resolveTaxComponents } from '@/lib/printer/tax-components';
-import { useCartStore } from '@/store/cart';
 import { useConfirm } from '@/hooks/use-confirm';
 import { useTranslations, useLocale, type AppConfig } from 'use-intl';
 import { PAYMENT_METHODS, type CustomPaymentMethod } from '@/lib/payment-methods';
@@ -226,9 +225,6 @@ export default function PaymentModal({
   quickReturnAfterPayment = false,
 }: Props) {
   const remaining = Number(bill.balance);
-  const cartCustomerId = useCartStore((s) => s.customerId);
-  const selectedCustomer = useCartStore((s) => s.customer);
-  const effectiveCustomerId = bill.customer_id || cartCustomerId || null;
   const { confirm, ConfirmDialog, isConfirmOpen } = useConfirm();
   const t = useTranslations('pos');
   const tExpenses = useTranslations('expenses');
@@ -278,7 +274,6 @@ export default function PaymentModal({
       Number(targetBill.balance) > 0 &&
       targetBill.payment_status !== 'paid' &&
       targetBill.payment_status !== 'refunded' &&
-      targetBill.payment_status !== 'partially_refunded' &&
       targetBill.order?.status !== 'cancelled',
     );
 
@@ -374,7 +369,10 @@ export default function PaymentModal({
     shouldAutoPrefillCashForBill(bill, pendingAttempt) ? 0 : null,
   );
   const [processing, setProcessing] = useState(false);
-  const [walletBalance, setWalletBalance] = useState<number | null>(null);
+  const [walletBalanceState, setWalletBalanceState] = useState<{
+    customerId: string;
+    balance: number;
+  } | null>(null);
   const [walletAmount, setWalletAmount] = useState(walletInputFromAttempt(pendingAttempt));
   const [customMethods, setCustomMethods] = useState<CustomPaymentMethod[]>([]);
   const managerApprovers = useManagerApprovers();
@@ -444,6 +442,7 @@ export default function PaymentModal({
   const [billDetails, setBillDetails] = useState<{
     id: number;
     order: Order | null;
+    customer: Bill['customer'];
     failed: boolean;
   } | null>(null);
   useEffect(() => {
@@ -452,32 +451,48 @@ export default function PaymentModal({
       .get(`/bills/${bill.id}`)
       .then(({ data }) => {
         if (!cancelled)
-          setBillDetails({ id: bill.id, order: data?.bill?.order ?? null, failed: false });
+          setBillDetails({
+            id: bill.id,
+            order: data?.bill?.order ?? null,
+            customer: data?.bill?.customer ?? null,
+            failed: false,
+          });
       })
       .catch(() => {
-        if (!cancelled) setBillDetails({ id: bill.id, order: null, failed: true });
+        if (!cancelled) setBillDetails({ id: bill.id, order: null, customer: null, failed: true });
       });
     return () => {
       cancelled = true;
     };
   }, [bill.id]);
   const detailOrder = billDetails?.id === bill.id ? billDetails.order : null;
+  const detailCustomer = billDetails?.id === bill.id ? billDetails.customer : null;
   const contextOrder = detailOrder ?? bill.order;
+  const effectiveCustomerId =
+    bill.customer_id ??
+    (!bill.split_group_id
+      ? (contextOrder?.customer_id ?? contextOrder?.customer?.id ?? null)
+      : null);
   const isOrderCancelled = contextOrder?.status === 'cancelled';
   const billTerminal =
     bill.payment_status === 'refunded' ||
-    bill.payment_status === 'partially_refunded' ||
+    (bill.payment_status === 'partially_refunded' && remainingMinor <= 0) ||
     isOrderCancelled;
   const isBillPaid = bill.payment_status === 'paid' && remainingMinor <= 0;
+  const walletBalance =
+    effectiveCustomerId && walletBalanceState?.customerId === String(effectiveCustomerId)
+      ? walletBalanceState.balance
+      : null;
   const billReadOnly = billTerminal || isBillPaid;
   const orderCustomer = detailOrder?.customer ?? bill.order?.customer;
+  const resolvedBillCustomer = detailCustomer ?? bill.customer;
   const cartCustomer = effectiveCustomerId
     ? String(orderCustomer?.id) === String(effectiveCustomerId)
       ? orderCustomer
-      : String(selectedCustomer?.id) === String(effectiveCustomerId)
-        ? selectedCustomer
+      : String(resolvedBillCustomer?.id) === String(effectiveCustomerId)
+        ? resolvedBillCustomer
         : null
-    : (orderCustomer ?? selectedCustomer);
+    : null;
 
   // An attempt only locks the bill it was made for; another check inherits
   // nothing from it.
@@ -977,14 +992,24 @@ export default function PaymentModal({
   }, [bill.id, formatInput, toDisplayUnit]);
 
   useEffect(() => {
-    const custId = bill.customer_id || cartCustomerId;
-    if (custId) {
+    let cancelled = false;
+    if (effectiveCustomerId) {
+      const targetCustomerId = String(effectiveCustomerId);
       api
-        .get(`/customers/${custId}/wallet`)
+        .get(`/customers/${effectiveCustomerId}/wallet`)
         .then((res) => {
-          setWalletBalance(Number(res.data.balance) || 0);
+          if (!cancelled) {
+            setWalletBalanceState({
+              customerId: targetCustomerId,
+              balance: Number(res.data.balance) || 0,
+            });
+          }
         })
-        .catch(() => setWalletBalance(0));
+        .catch(() => {
+          if (!cancelled) {
+            setWalletBalanceState({ customerId: targetCustomerId, balance: 0 });
+          }
+        });
     }
     api
       .get('/settings/loyalty')
@@ -1055,7 +1080,10 @@ export default function PaymentModal({
         }
       })
       .catch(() => setCustomMethods([]));
-  }, [bill.customer_id, cartCustomerId]);
+    return () => {
+      cancelled = true;
+    };
+  }, [effectiveCustomerId]);
 
   const walletAmt = toStoredUnit(parseFloat(walletAmount) || 0);
   const attemptTotalMinor = (attempt: PendingPaymentAttempt) =>
@@ -1741,18 +1769,28 @@ export default function PaymentModal({
       }
     }
     try {
+      const expectedBalance = attempt.zeroBalance
+        ? 0
+        : typeof attempt.balanceAtSubmit === 'number'
+          ? attempt.balanceAtSubmit
+          : undefined;
       const res = await api.post(
         attempt.zeroBalance ? `/bills/${bill.id}/payment` : `/bills/${bill.id}/payments`,
         attempt.zeroBalance
           ? {
               method: attempt.lines[0].method,
               amount: attempt.lines[0].amount,
+              ...(expectedBalance !== undefined ? { expected_balance: expectedBalance } : {}),
               customer_id: attempt.customerId,
               override_pin: kitchenOverridePin || undefined,
               approver_id: kitchenOverridePin ? effectiveKitchenApproverId || undefined : undefined,
             }
           : {
-              payments: attempt.lines,
+              payments: attempt.lines.map((line, idx) =>
+                idx === 0 && expectedBalance !== undefined
+                  ? { ...line, expected_balance: expectedBalance }
+                  : line,
+              ),
               customer_id: attempt.customerId,
               override_pin: kitchenOverridePin || undefined,
               approver_id: kitchenOverridePin ? effectiveKitchenApproverId || undefined : undefined,
@@ -1789,20 +1827,21 @@ export default function PaymentModal({
       setRequestFailure(null);
       setKitchenOverrideRequired(false);
       setActiveCol1Panel((panel) => (panel === 'kitchen-override' ? 'items' : panel));
-      if (updatedBill.payment_status !== 'paid') {
+      const refundedPayment = updatedBill.payment_status === 'partially_refunded';
+      if (updatedBill.payment_status !== 'paid' && !(refundedPayment && Number(updatedBill.balance) === 0)) {
         setPayments((rows) =>
           rows.map((row) => (row.transaction_id ? { ...row, transaction_id: '' } : row)),
         );
         if (onBillUpdate) onBillUpdate({ ...bill, ...updatedBill, order: bill.order });
         // Only a committed equal share retires its payer, and only once.
         if (
-          updatedBill.payment_status === 'partial' &&
+          (updatedBill.payment_status === 'partial' || refundedPayment) &&
           appliedEqualShare &&
           attemptTotalMinor(attempt) === appliedEqualShare.amountMinor
         ) {
           advanceEqualShare(appliedEqualShare);
         }
-        if (updatedBill.payment_status === 'partial') {
+        if ((updatedBill.payment_status === 'partial' || refundedPayment)) {
           toast.success(t('paymentRecorded'));
         } else {
           toast.error(
@@ -1978,6 +2017,8 @@ export default function PaymentModal({
         card_transaction_id_required: t('cardTransactionIdMissing'),
         bill_refunded: t('paymentBillRefunded'),
         bill_already_paid: t('paymentBillAlreadyPaid'),
+        order_cancelled: t('chargeOrderCancelled'),
+        balance_changed: t('paymentBalanceChanged'),
         customer_mismatch: t('paymentCustomerMismatch'),
         customer_unavailable: t('paymentCustomerUnavailable'),
         wallet_customer_required: t('paymentWalletCustomerRequired'),
@@ -2052,6 +2093,19 @@ export default function PaymentModal({
         lockAttempt(null);
         setFailure('not_applied');
         toast.error(reasonMessage);
+        if (failure.displayCode === 'balance_changed' && onBillUpdate) {
+          try {
+            const fresh = await api.get(`/bills/${bill.id}`, {
+              headers: operationHeaders(attempt.operationId),
+            });
+            const freshBill = fresh.data?.bill as Bill | undefined;
+            if (freshBill) {
+              onBillUpdate({ ...bill, ...freshBill, order: freshBill.order ?? bill.order });
+            }
+          } catch {
+            // Keep the balance_changed notice even if the refresh request fails.
+          }
+        }
       } else if (failure.trusted && failure.outcome === 'applied') {
         lockAttempt(attempt);
         setFailure('applied');
@@ -2087,7 +2141,7 @@ export default function PaymentModal({
       if (
         currentBill &&
         (currentBill.payment_status === 'refunded' ||
-          currentBill.payment_status === 'partially_refunded' ||
+          (currentBill.payment_status === 'partially_refunded' && Number(currentBill.balance) <= 0) ||
           currentBill.order?.status === 'cancelled')
       ) {
         onBillUpdate?.({ ...bill, ...currentBill, order: currentBill.order ?? bill.order });
@@ -2108,7 +2162,7 @@ export default function PaymentModal({
         });
         return;
       }
-      if (!currentBill || !['paid', 'partial', 'unpaid'].includes(currentBill.payment_status))
+      if (!currentBill || !['paid', 'partial', 'unpaid', 'partially_refunded'].includes(currentBill.payment_status))
         throw new Error('Bill status unavailable');
       onBillUpdate?.({ ...bill, ...currentBill, order: bill.order });
       // A bill read cannot attribute another payment's balance change to this
@@ -4150,6 +4204,16 @@ export default function PaymentModal({
                 >
                   {payCtaLabel}
                 </Button>
+                {bill.order?.type === 'delivery' &&
+                  bill.order.release_status !== 'scheduled' &&
+                  bill.order.status !== 'completed' && (
+                    <p
+                      data-testid="payment-modal-delivery-early-completion-note"
+                      className="mt-1.5 text-center text-[11px] leading-snug text-muted-foreground"
+                    >
+                      {t('earlyPaymentCompletionNote')}
+                    </p>
+                  )}
               </CheckoutPaymentStation>
             )}
           </div>

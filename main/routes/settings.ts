@@ -159,8 +159,12 @@ function upsertSettings(db: ReturnType<typeof getDatabase>, entries: Record<stri
 function validBusinessLocation(timezone: unknown, currency: unknown, country: unknown): boolean {
   if (timezone !== undefined && !isValidTimeZone(timezone)) return false;
   if (currency !== undefined && !isSyntacticallyValidCurrencyCode(currency)) return false;
-  if (country !== undefined && (typeof country !== 'string' || !/^[A-Z]{2}$/.test(country)))
+  if (
+    country !== undefined &&
+    (typeof country !== 'string' || !/^[A-Z]{2}$/.test(country) || !getCountryByCode(country))
+  ) {
     return false;
+  }
   return true;
 }
 
@@ -632,6 +636,9 @@ router.put('/tax', requirePermission('tax-configuration.manage'), (req: Request,
               country || currentSettings.country || '',
             )
           : undefined,
+      ...(country !== undefined
+        ? countryConfirmationPatch(country, currentSettings.country, req.body.country_selected)
+        : {}),
     });
     cloudSync.refreshRegistrationProfile();
     res.json(taxShape(getAllSettings(db)));
@@ -751,10 +758,12 @@ router.put('/discount', requirePermission('settings.manage'), (req: Request, res
       discount_max_percentage,
       discount_max_amount,
       discount_mode,
-      discount_requires_approval:
-        discount_requires_approval === true || discount_requires_approval === 'true'
-          ? 'true'
-          : 'false',
+      ...(discount_requires_approval !== undefined && {
+        discount_requires_approval:
+          discount_requires_approval === true || discount_requires_approval === 'true'
+            ? 'true'
+            : 'false',
+      }),
     });
     const s = getAllSettings(db);
     res.json({
@@ -2155,6 +2164,31 @@ const ALLOWED_WILDCARD_KEYS = new Set([
   'refund_manager_window',
 ]);
 
+const BOOLEAN_WILDCARD_KEYS = new Set([
+  'tables_required',
+  'tax_registered',
+  'bill_show_name',
+  'bill_show_address',
+  'bill_show_phone',
+  'bill_show_tax_id',
+  'bill_show_tax_breakdown',
+  'bill_show_customer_name',
+  'bill_show_customer_phone',
+  'bill_show_table_number',
+  'bill_show_large_order_number',
+  'taxes_enabled',
+  'loyalty_enabled',
+  'printer_trim_decimals',
+  'cash_drawer_pulse_enabled',
+  'telemetry_enabled',
+  'kds_enabled',
+  'require_kitchen_delivered_before_settlement',
+  'server_app_enabled',
+  'kot_printing_enabled',
+  'server_app_bill_printing_enabled',
+  'split_checks_enabled',
+]);
+
 /**
  * Settings whose payload needs schema validation the wildcard route cannot do.
  * Listed as an explicit deny so widening ALLOWED_WILDCARD_KEYS can never
@@ -2566,6 +2600,15 @@ router.put(
         req.params.key === 'diagnostics_consent' ||
         req.params.key === 'diagnostics_transmission_enabled';
       if (diagnosticsChoice) valueToPersist = boolFlag(value);
+      if (typeof req.params.key === 'string' && BOOLEAN_WILDCARD_KEYS.has(req.params.key)) {
+        valueToPersist = boolFlag(value);
+      }
+      if (req.params.key === 'country') {
+        if (!validBusinessLocation(undefined, undefined, value)) {
+          return res.status(400).json({ error: 'Invalid country' });
+        }
+        valueToPersist = value;
+      }
       if (req.params.key === 'currency') {
         valueToPersist = typeof value === 'string' ? value.trim().toUpperCase() : value;
         if (!isSyntacticallyValidCurrencyCode(valueToPersist)) {
@@ -2663,6 +2706,16 @@ router.put(
           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
         `).run(changeId, now());
         })();
+      } else if (req.params.key === 'country') {
+        const currentSettings = getAllSettings(db);
+        upsertSettings(db, {
+          country: valueToPersist as string,
+          ...countryConfirmationPatch(
+            valueToPersist as string,
+            currentSettings.country,
+            req.body?.country_selected,
+          ),
+        });
       } else {
         saveSetting.run(req.params.key, valueToPersist as string, now());
       }
@@ -2672,7 +2725,7 @@ router.put(
         db.prepare(`
         INSERT INTO settings (key, value, updated_at) VALUES ('anonymous_data_consent', ?, ?)
         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-      `).run(value, now());
+      `).run(valueToPersist as string, now());
       }
 
       // Best-effort push of the effective diagnostics permission to FloAdmin.

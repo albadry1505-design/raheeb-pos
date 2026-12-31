@@ -277,6 +277,15 @@ cart().loadItems([], 'tbl-reset', null, 1, '', 'ho-reset', ['service_charge'], [
 cart().setOrderType('delivery');
 assert.equal(cart().waivedChargeIds.size, 0, 'a real order-type change resets waived charges');
 assert.equal(cart().optedInChargeIds.size, 0, 'a real order-type change resets opted-in charges');
+cart().setCustomer({ id: 'A', name: 'First', phone: '01000000001' });
+cart().setCustomer(null);
+assert.equal(cart().deliveryCustomerPhone, '');
+cart().setCustomer({ id: 'B', name: 'Second', phone: '01000000002' });
+assert.equal(cart().deliveryCustomerName, 'Second');
+cart().setDeliveryCustomerName('Recipient');
+cart().setCustomer({ id: 'C', name: 'Third', phone: '01000000003' });
+assert.equal(cart().deliveryCustomerName, 'Recipient');
+assert.equal(cart().deliveryCustomerPhone, '01000000003');
 cart().clearCart();
 
 console.log('✓ cart variant identity and cart store checks passed');

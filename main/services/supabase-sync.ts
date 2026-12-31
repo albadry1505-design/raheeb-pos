@@ -108,6 +108,9 @@ function sqliteTimestampFromMs(ms: number): string {
 export class SupabaseSyncService {
   private flushTimer: ReturnType<typeof setInterval> | null = null;
   private flushPromise: Promise<void> | null = null;
+  private activeFlushEpoch = -1;
+  private configEpoch = 0;
+  private configAbort = new AbortController();
   private flushing = false;
   private runtimeStarted = false;
   private shutdownRequested = false;
@@ -216,13 +219,19 @@ export class SupabaseSyncService {
 
     const tokenProvided =
       typeof input.sync_token === 'string' && input.sync_token.trim().length > 0;
-    const nextToken = tokenProvided ? input.sync_token!.trim() : current.syncToken;
+    const destinationChanged = nextUrl !== current.supabaseUrl || nextStoreId !== current.storeId;
+    if (destinationChanged && !tokenProvided && nextEnabled) {
+      throw new Error('A new Sync Token is required when changing Supabase URL or Store ID');
+    }
+    const nextToken = tokenProvided
+      ? input.sync_token!.trim()
+      : destinationChanged
+        ? ''
+        : current.syncToken;
 
     if (nextEnabled && (!nextUrl || !nextStoreId || !nextToken)) {
       throw new Error('Supabase URL, Store ID, and Sync Token are required to enable sync');
     }
-
-    const destinationChanged = nextUrl !== current.supabaseUrl || nextStoreId !== current.storeId;
 
     const entries: Record<string, string> = {
       supabase_sync_enabled: nextEnabled ? '1' : '0',
@@ -232,12 +241,15 @@ export class SupabaseSyncService {
     };
     if (tokenProvided) {
       entries.supabase_sync_token = encryptSecret(nextToken, 'SupabaseSync');
+    } else if (destinationChanged) {
+      entries.supabase_sync_token = '';
     }
     if (destinationChanged) {
       entries.supabase_initial_backfill_done = '0';
       entries.supabase_last_sync_at = '';
     }
 
+    const configChanged = destinationChanged || tokenProvided || nextEnabled !== current.enabled;
     db.transaction(() => {
       this.upsertSettings(db, entries);
       if (destinationChanged) {
@@ -250,6 +262,13 @@ export class SupabaseSyncService {
         }
       }
     })();
+
+    if (configChanged) {
+      this.configEpoch += 1;
+      const prevAbort = this.configAbort;
+      this.configAbort = new AbortController();
+      prevAbort.abort();
+    }
 
     if (this.runtimeStarted && !this.shutdownRequested) {
       this.reload();
@@ -269,14 +288,22 @@ export class SupabaseSyncService {
     if (!cfg.configured) {
       throw new Error('Supabase URL, Store ID, and Sync Token must be configured first');
     }
-    const res = await this.postToIngest(cfg, { ping: true }, signal);
+    const runConfigEpoch = this.configEpoch;
+    const requestSignal = signal
+      ? AbortSignal.any([signal, this.configAbort.signal])
+      : this.configAbort.signal;
+    const res = await this.postToIngest(cfg, { ping: true }, requestSignal);
     const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
     if (!res.ok || data.ok !== true) {
       const msg = String(data.error || `Connection test failed (${res.status})`);
-      this.upsertSettings(getDatabase(), { supabase_last_error: sanitizeErrorMessage(msg) });
+      if (runConfigEpoch === this.configEpoch) {
+        this.upsertSettings(getDatabase(), { supabase_last_error: sanitizeErrorMessage(msg) });
+      }
       throw new Error(msg);
     }
-    this.upsertSettings(getDatabase(), { supabase_last_error: '' });
+    if (runConfigEpoch === this.configEpoch) {
+      this.upsertSettings(getDatabase(), { supabase_last_error: '' });
+    }
     return {
       ok: true,
       store_id: String(data.store_id || cfg.storeId),
@@ -383,10 +410,35 @@ export class SupabaseSyncService {
     } = {},
   ): Promise<void> {
     if (this.shutdownRequested || isOfflineMode() || isDatabaseMaintenanceActive()) return;
-    if (this.flushPromise) return this.flushPromise;
+    if (this.flushPromise) {
+      const prior = this.flushPromise;
+      if (
+        this.activeFlushEpoch === this.configEpoch &&
+        !options.ignoreBackoff &&
+        !options.ignoreEnabledFlag
+      ) {
+        return prior;
+      }
+      await prior.catch(() => {});
+      if (this.shutdownRequested || isOfflineMode() || isDatabaseMaintenanceActive()) return;
+      return this.flushOutbox(options);
+    }
+
+    const runConfigEpoch = this.configEpoch;
+    const configSignal = this.configAbort.signal;
+    const mergedSignal = options.signal
+      ? AbortSignal.any([options.signal, configSignal])
+      : configSignal;
+    this.activeFlushEpoch = runConfigEpoch;
 
     const run = this.withDatabaseRequest(async () => {
-      if (this.shutdownRequested || isOfflineMode() || this.flushing) return;
+      if (
+        this.shutdownRequested ||
+        isOfflineMode() ||
+        this.flushing ||
+        runConfigEpoch !== this.configEpoch
+      )
+        return;
       const db = getDatabase();
       const cfg = this.readConfig(db);
       if (!cfg.configured || (!cfg.enabled && !options.ignoreEnabledFlag)) return;
@@ -394,7 +446,13 @@ export class SupabaseSyncService {
       this.flushing = true;
       try {
         for (let batchNum = 0; batchNum < MAX_BATCHES_PER_CYCLE; batchNum++) {
-          if (this.shutdownRequested || isOfflineMode() || isDatabaseMaintenanceActive()) return;
+          if (
+            this.shutdownRequested ||
+            isOfflineMode() ||
+            isDatabaseMaintenanceActive() ||
+            runConfigEpoch !== this.configEpoch
+          )
+            return;
 
           const currentTs = sqliteTimestampFromMs(Date.now());
           const rows = (
@@ -483,8 +541,10 @@ export class SupabaseSyncService {
           }
 
           try {
-            const res = await this.postToIngest(cfg, payload, options.signal);
+            const res = await this.postToIngest(cfg, payload, mergedSignal);
+            if (runConfigEpoch !== this.configEpoch) return;
             const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+            if (runConfigEpoch !== this.configEpoch) return;
             if (!res.ok || data.ok !== true) {
               throw new Error(String(data.error || `Supabase sync failed (${res.status})`));
             }
@@ -513,6 +573,7 @@ export class SupabaseSyncService {
               : [];
 
             db.transaction(() => {
+              if (runConfigEpoch !== this.configEpoch) return;
               const delStmt = db.prepare(
                 'DELETE FROM supabase_sync_outbox WHERE id = ? AND change_seq = ?',
               );
@@ -525,7 +586,7 @@ export class SupabaseSyncService {
                 }
               ).cnt;
               this.upsertSettings(db, {
-                supabase_last_sync_at: serverTime,
+                ...(rejectedRows.length === 0 ? { supabase_last_sync_at: serverTime } : {}),
                 supabase_last_error:
                   rejectedRows.length > 0
                     ? sanitizeErrorMessage(
@@ -536,6 +597,7 @@ export class SupabaseSyncService {
               });
             })();
 
+            if (runConfigEpoch !== this.configEpoch) return;
             if (rejectedRows.length > 0) {
               this.markBatchFailed(db, rejectedRows, 'Rejected by cloud ingest validation');
               return;
@@ -545,7 +607,7 @@ export class SupabaseSyncService {
               return;
             }
           } catch (error) {
-            if (!this.shutdownRequested) {
+            if (!this.shutdownRequested && runConfigEpoch === this.configEpoch) {
               const errMsg = sanitizeErrorMessage(error);
               this.markBatchFailed(db, rows, errMsg);
               log.warn('[SupabaseSync] Batch sync failed:', errMsg);
@@ -556,9 +618,12 @@ export class SupabaseSyncService {
       } finally {
         this.flushing = false;
       }
-    }, options.signal);
+    }, mergedSignal);
 
     this.flushPromise = run.finally(() => {
+      if (this.activeFlushEpoch === runConfigEpoch) {
+        this.activeFlushEpoch = -1;
+      }
       this.flushPromise = null;
     });
     return this.flushPromise;

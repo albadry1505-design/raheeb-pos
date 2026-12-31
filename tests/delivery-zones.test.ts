@@ -245,6 +245,7 @@ test('delivery zones API: RBAC, wildcard guard, order snapshot, bill total, tax 
       body: {
         type: 'delivery',
         delivery_customer_name: 'أحمد علي',
+        delivery_customer_phone: '01012345678',
         delivery_zone_id: 'maadi',
         delivery_charge: 1, // tampered client value must be ignored
         items: [{ product_id: 'prod-1', quantity: 1 }],
@@ -274,6 +275,7 @@ test('delivery zones API: RBAC, wildcard guard, order snapshot, bill total, tax 
         body: {
           type: 'delivery',
           delivery_customer_name: 'أحمد علي',
+          delivery_customer_phone: '01012345678',
           delivery_zone_id: badZoneId,
           items: [{ product_id: 'prod-1', quantity: 1 }],
         },

@@ -2,10 +2,15 @@
 
 import { useState, useEffect, useRef } from 'react';
 import api from '@/lib/api';
-import { normalizeOverridePrice } from '@/lib/cart-price';
 import type { CartItem } from '@/lib/types';
 import type { AppliedCharge } from '@/lib/charges';
-import type { CartOrderType } from '@/store/cart';
+import {
+  buildTaxPreviewPayload,
+  type TaxPreviewChargeContext,
+  type TaxPreviewDiscount,
+} from '@/lib/tax-preview-payload';
+
+export type { TaxPreviewChargeContext, TaxPreviewDiscount };
 
 export interface TaxPreview {
   subtotal: number;
@@ -19,20 +24,6 @@ export interface TaxPreview {
   charges_breakdown?: AppliedCharge[];
   round_off: number;
   total: number;
-}
-
-export interface TaxPreviewChargeContext {
-  orderType: CartOrderType;
-  /** The platform text as typed; blank means the quote is a counter quote. */
-  onlinePlatform: string;
-  deliveryZoneId?: string | null;
-  waivedChargeIds: string[];
-  optedInChargeIds: string[];
-}
-
-export interface TaxPreviewDiscount {
-  type: 'percentage' | 'amount';
-  value: number;
 }
 
 interface TaxPreviewItem {
@@ -58,46 +49,13 @@ export function useTaxPreview(
   chargeContext?: TaxPreviewChargeContext,
 ): { tax: TaxPreview | null; loading: boolean; error: string | null } {
   const isEmpty = !items || items.length === 0;
-  const requestPayload = {
-    items: items.map((item) => ({
-      product_id: item.product.id,
-      // The backend refuses a preview for a product with active variants that
-      // names none, so the variant travels with the line or the till cannot
-      // price it. It is part of requestKey, so switching variant re-quotes.
-      variant_id: item.variant?.id ?? null,
-      quantity: item.quantity,
-      addons: item.addons.map((a) => ({
-        price: Number(a.price),
-        quantity: Number(a.quantity) || 1,
-      })),
-      discount_amount: 0,
-      ...(item.price_override
-        ? { price_override: { price: normalizeOverridePrice(item.price_override.price) } }
-        : {}),
-    })),
-    customer_id: customerId || null,
-    packaging_charge: packagingCharge || 0,
-    discount_type: discount?.type,
-    discount_value: discount?.value,
-    ...(chargeContext
-      ? {
-          order_type: chargeContext.orderType,
-          // The backend prices an online quote from variant.online_price, so the
-          // platform travels with the quote or the shown total can disagree with
-          // the created order.
-          online_platform:
-            chargeContext.orderType === 'online' && chargeContext.onlinePlatform.trim().length > 0
-              ? chargeContext.onlinePlatform
-              : undefined,
-          delivery_zone_id:
-            chargeContext.orderType === 'delivery' && chargeContext.deliveryZoneId
-              ? chargeContext.deliveryZoneId
-              : undefined,
-          waived_charge_ids: chargeContext.waivedChargeIds,
-          opted_in_charge_ids: chargeContext.optedInChargeIds,
-        }
-      : {}),
-  };
+  const requestPayload = buildTaxPreviewPayload(
+    items,
+    customerId,
+    packagingCharge,
+    discount,
+    chargeContext,
+  );
   const requestKey = JSON.stringify(requestPayload);
   const [tax, setTax] = useState<{ requestKey: string; summary: TaxPreview } | null>(null);
   const [loading, setLoading] = useState(!isEmpty);

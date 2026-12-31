@@ -20,6 +20,19 @@ import { findActiveDeliveryZone } from './delivery-zones';
 
 const TaxDecimal = Decimal.clone({ precision: 40, rounding: Decimal.ROUND_HALF_UP });
 
+export function lineSubtotal(
+  unitPrice: number,
+  quantity: number,
+  addons: { price: number; quantity?: number }[] = [],
+  discount = 0,
+): Decimal {
+  const unitTotal = addons.reduce(
+    (sum, addon) => sum.plus(new Decimal(addon.price || 0).mul(addon.quantity || 1)),
+    new Decimal(unitPrice),
+  );
+  return Decimal.max(0, unitTotal.mul(quantity).minus(discount));
+}
+
 export function computeDiscountTaxRatio(
   discountedSubtotal: Decimal.Value,
   subtotal: Decimal.Value,
@@ -1596,7 +1609,7 @@ export async function calculateTaxPreview(req: any, res: any): Promise<void> {
       const rawDisc = Number(itemData.discount_amount);
       const itemDiscount = Number.isFinite(rawDisc) && rawDisc >= 0 ? rawDisc : 0;
 
-      let subtotal = unitPrice * quantity;
+      const pricedAddons: { price: number; quantity: number }[] = [];
       if (itemData.addons) {
         for (const addon of itemData.addons) {
           if (!addon) continue;
@@ -1641,10 +1654,10 @@ export async function calculateTaxPreview(req: any, res: any): Promise<void> {
             res.status(400).json({ error: 'Add-on price must be a finite non-negative number' });
             return;
           }
-          subtotal += addonPrice * addonQty * quantity;
+          pricedAddons.push({ price: addonPrice, quantity: addonQty });
         }
       }
-      subtotal = Math.max(0, subtotal - itemDiscount);
+      const subtotal = lineSubtotal(unitPrice, quantity, pricedAddons, itemDiscount).toNumber();
 
       resolvedItems.push({
         product,

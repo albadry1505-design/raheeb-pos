@@ -121,7 +121,7 @@ async function main() {
     {
       const createRes = await api(baseUrl, '/api/orders', {
         method: 'POST',
-        body: { type: 'delivery', delivery_customer_name: 'Test Customer', delivery_charge: 50, items: [
+        body: { type: 'delivery', delivery_customer_name: 'Test Customer', delivery_customer_phone: '01012345678', delivery_charge: 50, items: [
           { product_id: 'prod-24-a', quantity: 1 },
           { product_id: 'prod-24-b', quantity: 1 },
           { product_id: 'prod-24-c', quantity: 1 },

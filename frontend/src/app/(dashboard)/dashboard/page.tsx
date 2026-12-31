@@ -1,18 +1,11 @@
 'use client';
 
 import { useState, useEffect } from 'react';
-import type { ReactNode } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
-import Link from 'next/link';
-import { useAuthStore } from '@/store/auth';
-import api from '@/lib/api';
 import {
   ArrowDownRight,
-  ArrowRight,
   ArrowUpRight,
   Banknote,
-  BarChart3,
-  CheckCircle2,
   ChefHat,
   ChevronDown,
   ClipboardList,
@@ -28,20 +21,40 @@ import {
   Minus,
   ReceiptText,
   RotateCcw,
-  Tags,
   Timer,
   TrendingUp,
   Trophy,
-  Wallet,
-  type LucideIcon,
 } from 'lucide-react';
-import { useTranslations, useLocale, type AppConfig } from 'use-intl';
-import { Ltr } from '@/components/layout/Ltr';
+import { useTranslations, useLocale } from 'use-intl';
+import toast from 'react-hot-toast';
+import { useAuthStore } from '@/store/auth';
+import api from '@/lib/api';
 import { CashCloseModal } from '@/components/dashboard/CashCloseModal';
 import { BusinessDayModal } from '@/components/dashboard/BusinessDayModal';
 import { ShiftOpenModal } from '@/components/dashboard/ShiftOpenModal';
 import { ShiftCloseModal } from '@/components/dashboard/ShiftCloseModal';
-import { DayShiftsBreakdown } from '@/components/dashboard/DayShiftsBreakdown';
+import { SendWhatsAppReportModal } from '@/components/dashboard/SendWhatsAppReportModal';
+import {
+  DeliveryOrdersReportCard,
+  type DeliverySummary,
+} from '@/components/dashboard/DeliveryOrdersReportCard';
+import { type PriceExceptionsReport } from '@/components/dashboard/PriceExceptionsCard';
+import { DashboardOverviewTab } from '@/components/dashboard/DashboardOverviewTab';
+import { DashboardOperationsTab } from '@/components/dashboard/DashboardOperationsTab';
+import { DashboardSalesTab } from '@/components/dashboard/DashboardSalesTab';
+import type {
+  DailyStats,
+  DashboardMetric,
+  DashboardTabKey,
+  DashboardTile,
+  DaySummary,
+  FinancialSummary,
+  Insights,
+  PeriodMode,
+  RecentOrder,
+  TopProduct,
+  WeeklyComparison,
+} from '@/components/dashboard/types';
 import {
   useCashClose,
   type DayShiftDetail,
@@ -49,11 +62,15 @@ import {
 } from '@/hooks/useCashClose';
 import { useBusinessDay } from '@/hooks/useBusinessDay';
 import { useCashSession } from '@/hooks/useCashSession';
-import { getCurrencyMinorUnitFactor } from '@/lib/countries';
-import toast from 'react-hot-toast';
 import { useFormatCurrency } from '@/hooks/useFormatCurrency';
 import { useFormatDate } from '@/hooks/useFormatDate';
-import { PriceExceptionsCard } from '@/components/dashboard/PriceExceptionsCard';
+import { getCurrencyMinorUnitFactor } from '@/lib/countries';
+import { splitHoursMinutes } from '@/lib/table-timing';
+import { tenantCan } from '@/lib/permissions';
+import { businessDateForInstant } from '@shared/business-date';
+import { downloadBlob } from '@/lib/download';
+import { exportReportAsPdf, MenuPopupBlockedError } from '@/lib/export-pdf';
+import { shareDailySalesViaWhatsApp } from '@/lib/whatsapp-share';
 import { Button } from '@/components/ui/button';
 import { DatePickerInput } from '@/components/ui/date-picker-input';
 import {
@@ -64,168 +81,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
-import { PAYMENT_METHODS } from '@/lib/payment-methods';
-import { ORDER_STATUS_LABEL_KEYS } from '@/lib/i18n-enums';
-import { splitHoursMinutes } from '@/lib/table-timing';
-import { tenantCan } from '@/lib/permissions';
-import { businessDateForInstant } from '@shared/business-date';
-import { HIDE_STAFF_SECTIONS_TEMPORARILY } from '@shared/feature-flags';
-import { downloadBlob } from '@/lib/download';
-import { exportReportAsPdf, MenuPopupBlockedError } from '@/lib/export-pdf';
-import { SendWhatsAppReportModal } from '@/components/dashboard/SendWhatsAppReportModal';
-import {
-  DeliveryOrdersReportCard,
-  type DeliverySummary,
-} from '@/components/dashboard/DeliveryOrdersReportCard';
-import { shareDailySalesViaWhatsApp } from '@/lib/whatsapp-share';
-
-interface PaymentMethodBreakdown {
-  method: string | null;
-  count: number;
-  total: number;
-}
-
-interface DailyStats {
-  sales: number;
-  runningOrders: number;
-  pendingOrders: number;
-  tablesOccupied: number;
-  avgTableTurnMinutes?: number | null;
-  paymentMethods: PaymentMethodBreakdown[];
-}
-
-interface DaySummary {
-  date: string;
-  orders: { count: number; total: number };
-  bills: { count: number; total: number; collected: number };
-  customers: { new: number };
-  paymentMethods: PaymentMethodBreakdown[];
-}
-
-interface RefundActivity {
-  id: number;
-  amount: number;
-  method: string;
-  reason: string | null;
-  created_at: string;
-  bill_number: string;
-  paid_at: string;
-  order_number: string;
-  approved_by_name: string;
-}
-
-interface PeriodProfitability {
-  total_quantity: number;
-  net_revenue: number;
-  known_cost_revenue: number;
-  known_cost_quantity: number;
-  unknown_cost_quantity: number;
-  cost_status: 'known' | 'partial' | 'unknown';
-  ingredient_cost: number | null;
-  profit: number | null;
-  margin_percent: number | null;
-}
-
-interface FinancialSummary {
-  startDate: string;
-  endDate: string;
-  grossCollected: number;
-  refunded: number;
-  netCollected: number;
-  billCount: number;
-  refundCount: number;
-  averageOrderValue: number;
-  paymentMethods: PaymentMethodBreakdown[];
-  refunds: RefundActivity[];
-  profitability?: PeriodProfitability;
-}
-
-interface TopProduct {
-  product_id: number | string;
-  product_name: string;
-  total_quantity: number;
-  total_revenue: number;
-  order_count: number;
-  net_revenue?: number;
-  known_cost_revenue?: number;
-  known_cost_quantity?: number;
-  unknown_cost_quantity?: number;
-  cost_status?: 'known' | 'partial' | 'unknown';
-  ingredient_cost?: number | null;
-  profit?: number | null;
-  margin_percent?: number | null;
-}
-
-interface RecentOrder {
-  id: number;
-  order_number: string;
-  status: string;
-  total: number;
-  customer_name: string | null;
-  table_name: string | null;
-  created_at: string;
-}
-
-interface TopStaff {
-  user_id: string;
-  name: string;
-  role: string;
-  revenue: number;
-  orderCount: number;
-}
-
-interface TopCategory {
-  category_id: string | null;
-  name: string;
-  quantity: number;
-  revenue: number;
-}
-
-interface HourBucket {
-  hour: number;
-  orderCount: number;
-}
-
-interface DayBucket {
-  dayIndex: number;
-  orderCount: number;
-}
-
-interface Insights {
-  windowDays: number;
-  aov: number;
-  avgPrepTimeMinutes: number | null;
-  topStaff: TopStaff[];
-  topCategories: TopCategory[];
-  busiestHour: HourBucket | null;
-  idlestHour: HourBucket | null;
-  busiestDayOfWeek: DayBucket | null;
-  idlestDayOfWeek: DayBucket | null;
-}
-
-interface WeeklyComparison {
-  sales: number;
-  averageOrderValue: number;
-}
-
-interface DashboardTile {
-  label: string;
-  value: string | number;
-  icon: LucideIcon;
-  color: string;
-  iconBg: string;
-  href: string;
-  comparison?: ReactNode;
-  meta?: string;
-}
-
-interface DashboardMetric {
-  label: string;
-  value: string;
-  icon: LucideIcon;
-  iconBg: string;
-  comparison?: ReactNode;
-}
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 
 function getMonthRange(month: string): { startDate: string; endDate: string } {
   const [year, monthNumber] = month.split('-').map(Number);
@@ -239,49 +95,18 @@ function shiftDate(date: string, days: number): string {
   return value.toISOString().slice(0, 10);
 }
 
-/** Formats a 0-23 local hour index as a locale-appropriate time label (e.g. "2 PM"). */
-function formatHourLabel(hour: number, locale: string): string {
-  const reference = new Date(Date.UTC(2000, 0, 1, hour));
-  return new Intl.DateTimeFormat(locale, { hour: 'numeric', timeZone: 'UTC' }).format(reference);
-}
-
-/** Formats a 0=Sunday..6=Saturday index as a locale-appropriate weekday name. */
-function formatWeekdayLabel(dayIndex: number, locale: string): string {
-  // Reference Sunday date for locale weekday formatting.
-  const reference = new Date(2000, 0, 2 + dayIndex);
-  return new Intl.DateTimeFormat(locale, { weekday: 'long' }).format(reference);
-}
-
-const orderStatusColor: Record<string, string> = {
-  pending: 'text-yellow-600 dark:text-yellow-400',
-  preparing: 'text-blue-600 dark:text-blue-400',
-  ready: 'text-green-600 dark:text-green-400',
-  served: 'text-purple-600 dark:text-purple-400',
-  completed: 'text-muted-foreground',
-  cancelled: 'text-red-500 dark:text-red-400',
-};
-
-type OrdersKey = keyof AppConfig['Messages']['orders'];
-type PosKey = keyof AppConfig['Messages']['pos'];
-
-// Built-in payment method label keys mapped to typed `pos` leaf keys.
-const BUILT_IN_PAYMENT_KEYS = {
-  cash: 'methodCash',
-  card: 'methodCard',
-} as const satisfies Record<'cash' | 'card', PosKey>;
-
 export default function DashboardPage() {
   const searchParams = useSearchParams();
   const { currentTenant } = useAuthStore();
   const t = useTranslations('dashboard');
   const tCommon = useTranslations('common');
-  const tPos = useTranslations('pos');
-  const tOrders = useTranslations('orders');
   const tProducts = useTranslations('products');
   const tSettings = useTranslations('settings');
   const tWhatsAppConnection = useTranslations('whatsapp.connection');
   const tWhatsAppSend = useTranslations('whatsapp.send');
   const router = useRouter();
+
+  const [activeTab, setActiveTab] = useState<DashboardTabKey>('overview');
   const [stats, setStats] = useState<DailyStats | null>(null);
   const [daySummary, setDaySummary] = useState<DaySummary | null>(null);
   const [financialSummary, setFinancialSummary] = useState<FinancialSummary | null>(null);
@@ -289,6 +114,16 @@ export default function DashboardPage() {
   const [recentOrders, setRecentOrders] = useState<RecentOrder[]>([]);
   const [insights, setInsights] = useState<Insights | null>(null);
   const [deliverySummary, setDeliverySummary] = useState<DeliverySummary | null>(null);
+  const [deliveryModeFilter, setDeliveryModeFilter] = useState<'all' | 'private' | 'external'>(
+    'all',
+  );
+  const [deliveryCompletedOnly, setDeliveryCompletedOnly] = useState(false);
+  const [priceExceptionsReport, setPriceExceptionsReport] =
+    useState<PriceExceptionsReport | null>(null);
+  const [priceExceptionsSelection, setPriceExceptionsSelection] = useState({
+    rangeKey: '',
+    shiftId: '',
+  });
   const [weeklyComparison, setWeeklyComparison] = useState<WeeklyComparison | null>(null);
   const [loading, setLoading] = useState(true);
   const [isExporting, setIsExporting] = useState(false);
@@ -309,9 +144,7 @@ export default function DashboardPage() {
   const { formatDateTime } = useFormatDate();
   const locale = useLocale();
   const timeZone = currentTenant?.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone;
-  // The store's business day starts at its configured time, not at midnight, so
-  // the day picker and its upper bound follow the same rule the cash-close modal
-  // and the drawer movements use instead of the plain tenant-local date.
+  // Business day follows configured start time rather than midnight so pickers align with cash close.
   const todayLocal = businessDateForInstant({
     instant: new Date(),
     timezone: timeZone,
@@ -321,7 +154,7 @@ export default function DashboardPage() {
   const [selectedMonth, setSelectedMonth] = useState(todayLocal.slice(0, 7));
   const [rangeStartDate, setRangeStartDate] = useState(() => shiftDate(todayLocal, -6));
   const [rangeEndDate, setRangeEndDate] = useState(todayLocal);
-  const [periodMode, setPeriodMode] = useState<'day' | 'month' | 'range'>('day');
+  const [periodMode, setPeriodMode] = useState<PeriodMode>('day');
   const isToday = periodMode === 'day' && selectedDate === todayLocal;
   const range =
     periodMode === 'month'
@@ -329,6 +162,11 @@ export default function DashboardPage() {
       : periodMode === 'range'
         ? { startDate: rangeStartDate, endDate: rangeEndDate }
         : { startDate: selectedDate, endDate: selectedDate };
+  const priceExceptionsRangeKey = `${range.startDate}:${range.endDate}`;
+  const priceExceptionsShiftId =
+    priceExceptionsSelection.rangeKey === priceExceptionsRangeKey
+      ? priceExceptionsSelection.shiftId
+      : '';
 
   const handleRangeStartChange = (nextFrom: string) => {
     if (!nextFrom) return;
@@ -362,7 +200,7 @@ export default function DashboardPage() {
     }
   }, [currentTenant, isOwner, router]);
 
-  // Reset loading state during render when query parameters change.
+  // Reset loading state during render when core query parameters change.
   const syncKey = `${isOwner}:${periodMode}:${range.startDate}:${range.endDate}`;
   const [syncedKey, setSyncedKey] = useState(syncKey);
   if (syncKey !== syncedKey) {
@@ -404,10 +242,7 @@ export default function DashboardPage() {
               return null;
             })
         : Promise.resolve(null);
-    // `dashboard.view` and `reports.financial.view` are independently configurable, so an
-    // owner may grant one without the other. Skip the financial-summary call entirely in
-    // that case rather than letting its 403 reject the whole Promise.all and blank the tiles
-    // (running orders, tables, top products, ...) that only need `dashboard.view`.
+    // Skip financial-summary when `reports.financial.view` is absent so its 403 does not blank other tiles.
     const financialSummaryRequest = canViewFinancials
       ? api.get('/reports/financial-summary', {
           params: { start_date: range.startDate, end_date: range.endDate },
@@ -436,36 +271,17 @@ export default function DashboardPage() {
             : { days: 30 },
         signal: controller.signal,
       }),
-      api.get('/reports/delivery-summary', {
-        params:
-          periodMode !== 'day'
-            ? { start_date: range.startDate, end_date: range.endDate, limit: 100 }
-            : { date: selectedDate, limit: 100 },
-        signal: controller.signal,
-      }),
       comparisonRequest,
     ])
-      .then(
-        ([
-          statsRes,
-          summaryRes,
-          financialRes,
-          topRes,
-          recentRes,
-          insightsRes,
-          deliveryRes,
-          comparisonRes,
-        ]) => {
-          setStats(statsRes?.data ?? null);
-          setDaySummary(summaryRes?.data?.summary ?? null);
-          setFinancialSummary(financialRes?.data.financialSummary ?? null);
-          setTopProducts(topRes.data.topProducts || []);
-          setRecentOrders(recentRes.data.recentOrders || []);
-          setInsights(insightsRes.data);
-          setDeliverySummary(deliveryRes.data?.deliverySummary ?? null);
-          setWeeklyComparison(comparisonRes);
-        },
-      )
+      .then(([statsRes, summaryRes, financialRes, topRes, recentRes, insightsRes, comparisonRes]) => {
+        setStats(statsRes?.data ?? null);
+        setDaySummary(summaryRes?.data?.summary ?? null);
+        setFinancialSummary(financialRes?.data.financialSummary ?? null);
+        setTopProducts(topRes.data.topProducts || []);
+        setRecentOrders(recentRes.data.recentOrders || []);
+        setInsights(insightsRes.data);
+        setWeeklyComparison(comparisonRes);
+      })
       .catch((err: unknown) => {
         if (err instanceof Error && (err.name === 'CanceledError' || err.name === 'AbortError'))
           return;
@@ -476,18 +292,64 @@ export default function DashboardPage() {
       });
     return () => controller.abort();
     // oxlint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOwner, canViewFinancials, periodMode, selectedDate, selectedMonth, rangeStartDate, rangeEndDate]);
+
+  // Isolate delivery report fetches so toggling delivery filters does not refetch the whole dashboard.
+  useEffect(() => {
+    if (!isOwner) return;
+    const controller = new AbortController();
+    api
+      .get('/reports/delivery-summary', {
+        params: {
+          ...(periodMode !== 'day'
+            ? { start_date: range.startDate, end_date: range.endDate, limit: 100 }
+            : { date: selectedDate, limit: 100 }),
+          ...(deliveryModeFilter !== 'all' ? { delivery_mode: deliveryModeFilter } : {}),
+          ...(deliveryCompletedOnly ? { completed_only: 'true' } : {}),
+        },
+        signal: controller.signal,
+      })
+      .then((res) => {
+        setDeliverySummary(res.data?.deliverySummary ?? null);
+      })
+      .catch((err: unknown) => {
+        if (err instanceof Error && (err.name === 'CanceledError' || err.name === 'AbortError'))
+          return;
+        toast.error(tCommon('somethingWrong'));
+      });
+    return () => controller.abort();
+    // oxlint-disable-next-line react-hooks/exhaustive-deps
   }, [
     isOwner,
-    canViewFinancials,
     periodMode,
     selectedDate,
-    selectedMonth,
-    rangeStartDate,
-    rangeEndDate,
+    range.startDate,
+    range.endDate,
+    deliveryModeFilter,
+    deliveryCompletedOnly,
   ]);
 
-  // Day-close wizard lives in useCashClose + CashCloseModal; the page
-  // only opens it and mounts it.
+  useEffect(() => {
+    if (!isOwner) return;
+    const controller = new AbortController();
+    api
+      .get('/reports/price-exceptions', {
+        params: {
+          start_date: range.startDate,
+          end_date: range.endDate,
+          shift_id: priceExceptionsShiftId || undefined,
+        },
+        signal: controller.signal,
+      })
+      .then((res) => {
+        setPriceExceptionsReport(res.data.priceExceptions ?? null);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setPriceExceptionsReport(null);
+      });
+    return () => controller.abort();
+  }, [isOwner, range.startDate, range.endDate, priceExceptionsShiftId]);
+
   const cashClose = useCashClose();
   const { openCloseModal } = cashClose;
   const businessDay = useBusinessDay();
@@ -595,6 +457,12 @@ export default function DashboardPage() {
   };
 
   const hasAnyOpenShift = Boolean(shiftSession.session) || shiftSession.openSessions.length > 0;
+  const openShiftsCount =
+    shiftSession.openSessions.length > 0
+      ? shiftSession.openSessions.length
+      : shiftSession.session
+        ? 1
+        : 0;
   const cashCloseAction = searchParams.get('action');
   const requestedCashCloseView = searchParams.get('view');
   const cashCloseView =
@@ -780,9 +648,9 @@ export default function DashboardPage() {
           : 'bg-muted text-muted-foreground';
     return (
       <span
-        className={`inline-flex items-center gap-1 rounded-full px-2 py-1 text-[11px] font-semibold ${tone}`}
+        className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold ${tone}`}
       >
-        <Icon size={13} />
+        <Icon size={12} />
         {label}
       </span>
     );
@@ -797,6 +665,7 @@ export default function DashboardPage() {
         weeklyComparison.averageOrderValue,
       )
     : null;
+
   const primaryTiles: DashboardTile[] =
     periodMode !== 'day'
       ? [
@@ -962,103 +831,47 @@ export default function DashboardPage() {
     ? activeDayForSelectedDate.dayShiftsSummary
     : dayShiftsState.summary;
 
+  const priceExceptionsCount = priceExceptionsReport?.count ?? 0;
+  const priceExceptionsTotal = priceExceptionsReport?.totalDifference ?? 0;
+  const operationsBadgeCount =
+    (selectedDayShiftsSummary?.open_shifts ?? 0) + (priceExceptionsCount > 0 ? 1 : 0);
+  const deliveryBadgeCount =
+    (deliverySummary?.totals.unpaidCount ?? 0) > 0 ||
+    (deliverySummary?.unassignedCourierCount ?? 0) > 0
+      ? deliverySummary?.totals.unpaidCount || deliverySummary?.unassignedCourierCount || 0
+      : 0;
+
   return (
     <div className="min-h-full bg-background p-4 sm:p-6 lg:p-7">
-      <div className="mb-7 flex flex-col gap-4 xl:flex-row xl:items-end xl:justify-between">
-        <div>
+      {/* Row 1: Title, live operational status pill, and shift/day controls */}
+      <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex flex-wrap items-center gap-2.5">
           <h1 className="text-2xl font-semibold tracking-tight text-foreground sm:text-3xl">
             {t('title')}
           </h1>
-          <p className="mt-1 text-sm text-muted-foreground">
-            {periodMode === 'month'
-              ? t('selectMonth')
-              : periodMode === 'range'
-                ? t('periodWindow', { start: rangeStartDate, end: rangeEndDate })
-                : t('selectDate')}
-          </p>
+          {businessDay.currentDay && (
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-xs font-medium text-emerald-700 dark:text-emerald-300">
+              <span className="size-1.5 rounded-full bg-emerald-500" />
+              {t('dayOpenStatusPill', { number: businessDay.currentDay.day_number })}
+              {openShiftsCount > 0 && (
+                <>
+                  <span>·</span>
+                  <span>{t('openShiftsCountPill', { count: openShiftsCount })}</span>
+                </>
+              )}
+            </span>
+          )}
         </div>
 
-        <div className="flex flex-wrap items-center justify-start gap-2 xl:justify-end">
-          {periodMode === 'day' ? (
-            <DatePickerInput
-              type="date"
-              value={selectedDate}
-              max={todayLocal}
-              onChange={(e) => e.target.value && setSelectedDate(e.target.value)}
-              className="h-10 rounded-xl border border-border bg-card ps-3 text-sm text-foreground shadow-sm focus:outline-none focus:ring-2 focus:ring-brand/30"
-              buttonClassName="rounded-e-xl"
-              aria-label={t('selectDate')}
-              pickerAriaLabel={t('openDatePicker')}
-            />
-          ) : periodMode === 'month' ? (
-            <DatePickerInput
-              type="month"
-              value={selectedMonth}
-              max={todayLocal.slice(0, 7)}
-              onChange={(e) => e.target.value && setSelectedMonth(e.target.value)}
-              className="h-10 rounded-xl border border-border bg-card ps-3 text-sm text-foreground shadow-sm focus:outline-none focus:ring-2 focus:ring-brand/30"
-              buttonClassName="rounded-e-xl"
-              aria-label={t('selectMonth')}
-              pickerAriaLabel={t('openMonthPicker')}
-            />
-          ) : (
-            <div className="flex flex-wrap items-center gap-2">
-              <DatePickerInput
-                type="date"
-                value={rangeStartDate}
-                max={todayLocal}
-                onChange={(e) => handleRangeStartChange(e.target.value)}
-                className="h-10 rounded-xl border border-border bg-card ps-3 text-sm text-foreground shadow-sm focus:outline-none focus:ring-2 focus:ring-brand/30"
-                buttonClassName="rounded-e-xl"
-                aria-label={t('periodStart')}
-                pickerAriaLabel={t('openDatePicker')}
-              />
-              <DatePickerInput
-                type="date"
-                value={rangeEndDate}
-                min={rangeStartDate}
-                max={
-                  shiftDate(rangeStartDate, 92) < todayLocal
-                    ? shiftDate(rangeStartDate, 92)
-                    : todayLocal
-                }
-                onChange={(e) => handleRangeEndChange(e.target.value)}
-                className="h-10 rounded-xl border border-border bg-card ps-3 text-sm text-foreground shadow-sm focus:outline-none focus:ring-2 focus:ring-brand/30"
-                buttonClassName="rounded-e-xl"
-                aria-label={t('periodEnd')}
-                pickerAriaLabel={t('openDatePicker')}
-              />
-            </div>
-          )}
-
-          <div
-            className="flex h-10 rounded-xl border border-border bg-card p-1 shadow-sm"
-            role="group"
-            aria-label={t('periodView')}
-          >
-            {(['day', 'month', 'range'] as const).map((mode) => (
-              <button
-                key={mode}
-                type="button"
-                onClick={() => setPeriodMode(mode)}
-                className={`min-w-16 rounded-lg px-3 text-sm font-medium transition-colors ${periodMode === mode ? 'bg-foreground text-background shadow-sm' : 'text-muted-foreground hover:bg-muted'}`}
-                aria-pressed={periodMode === mode}
-              >
-                {t(mode)}
-              </button>
-            ))}
-          </div>
-
-          <span className="mx-1 hidden h-7 w-px bg-border xl:block" aria-hidden="true" />
-
+        <div className="flex flex-wrap items-center gap-2">
           {canUseShift && (
             <Button
               type="button"
-              variant={hasAnyOpenShift ? 'outline' : 'outline'}
+              variant="outline"
               disabled={shiftSession.loading}
               onClick={() => void handleOpenOrCloseShiftFromDashboard()}
               data-testid="dashboard-shift-action-btn"
-              className={`h-10 rounded-xl px-4 shadow-sm ${
+              className={`h-9 rounded-xl px-3.5 shadow-sm ${
                 hasAnyOpenShift
                   ? 'border-emerald-500/60 bg-emerald-50/70 text-emerald-800 hover:bg-emerald-100 dark:bg-emerald-950/40 dark:text-emerald-200 dark:hover:bg-emerald-950/70'
                   : 'bg-card text-foreground'
@@ -1075,71 +888,304 @@ export default function DashboardPage() {
           <Button
             type="button"
             onClick={() => void businessDay.openModal()}
-            disabled={businessDay.loading}
+            disabled={businessDay.loading || Boolean(businessDay.error)}
+            title={businessDay.error ?? undefined}
             data-testid="dashboard-day-close-btn"
-            className={`h-10 rounded-xl px-4 shadow-sm ${
-              businessDay.currentDay
-                ? 'bg-brand text-white hover:bg-brand-hover'
-                : 'border border-emerald-600/40 bg-emerald-600 text-white hover:bg-emerald-700'
+            className={`h-9 rounded-xl px-3.5 shadow-sm ${
+              businessDay.error
+                ? 'border border-destructive/40 bg-destructive/10 text-destructive hover:bg-destructive/15'
+                : businessDay.currentDay
+                  ? 'bg-brand text-white hover:bg-brand-hover'
+                  : 'border border-emerald-600/40 bg-emerald-600 text-white hover:bg-emerald-700'
             }`}
           >
             {businessDay.currentDay ? <Lock size={14} /> : <LockOpen size={14} />}
-            {businessDay.currentDay
-              ? t('closeBusinessDayAction', { number: businessDay.currentDay.day_number })
-              : t('openBusinessDay')}
+            {businessDay.error
+              ? businessDay.error
+              : businessDay.currentDay
+                ? t('closeBusinessDayAction', { number: businessDay.currentDay.day_number })
+                : t('openBusinessDay')}
           </Button>
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button
-                type="button"
-                variant="outline"
-                disabled={isExporting}
-                className="h-10 rounded-xl bg-card px-4 shadow-sm"
-                title={t('exportSales')}
-              >
-                <Download size={14} />
-                {t('exportSales')}
-                <ChevronDown size={14} />
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="w-48">
-              <DropdownMenuItem onSelect={() => exportDailySales('xlsx')}>
-                <FileSpreadsheet size={14} />
-                {t('exportXlsx')}
-              </DropdownMenuItem>
-              <DropdownMenuItem onSelect={() => exportDailySales('csv')}>
-                <FileText size={14} />
-                {t('exportCsv')}
-              </DropdownMenuItem>
-              <DropdownMenuItem onSelect={() => exportDailySales('pdf')}>
-                <FileText size={14} />
-                {t('exportPdf')}
-              </DropdownMenuItem>
-              {canSendDailySalesWhatsApp && (
-                <DropdownMenuItem onSelect={() => setDailySalesWhatsAppOpen(true)}>
-                  <MessageCircle size={14} className="text-emerald-500" />
-                  {t('sendViaWhatsApp')}
-                </DropdownMenuItem>
-              )}
-              <DropdownMenuItem onSelect={() => exportDailyInvoices()}>
-                <FileText size={14} />
-                {t('exportInvoicesPdf')}
-              </DropdownMenuItem>
-              <DropdownMenuSeparator />
-              <DropdownMenuLabel>{t('exportCustomerSales')}</DropdownMenuLabel>
-              <DropdownMenuItem onSelect={() => exportCustomerSales('xlsx')}>
-                <FileSpreadsheet size={14} />
-                {t('exportXlsx')}
-              </DropdownMenuItem>
-              <DropdownMenuItem onSelect={() => exportCustomerSales('csv')}>
-                <FileText size={14} />
-                {t('exportCsv')}
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
         </div>
       </div>
 
+      <Tabs
+        value={activeTab}
+        onValueChange={(value) => setActiveTab(value as DashboardTabKey)}
+        className="gap-4"
+      >
+        {/* Row 2: Section tabs + period selector + date picker + export dropdown */}
+        <div className="flex flex-col gap-3 border-b border-border pb-3 xl:flex-row xl:items-center xl:justify-between">
+          <TabsList
+            aria-label={t('dashboardSections')}
+            className="h-auto w-full justify-start gap-1 overflow-x-auto rounded-xl bg-muted/60 p-1 sm:w-fit"
+          >
+            <TabsTrigger
+              value="overview"
+              data-testid="dashboard-tab-overview"
+              className="flex-none rounded-lg px-3.5 py-2 text-xs font-semibold sm:text-sm"
+            >
+              {t('tabOverview')}
+            </TabsTrigger>
+            <TabsTrigger
+              value="operations"
+              data-testid="dashboard-tab-operations"
+              className="flex-none rounded-lg px-3.5 py-2 text-xs font-semibold sm:text-sm"
+            >
+              {t('tabOperations')}
+              {operationsBadgeCount > 0 && (
+                <span className="rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[11px] leading-none text-amber-700 dark:text-amber-300 tabular-nums">
+                  {operationsBadgeCount}
+                </span>
+              )}
+            </TabsTrigger>
+            <TabsTrigger
+              value="sales"
+              data-testid="dashboard-tab-sales"
+              className="flex-none rounded-lg px-3.5 py-2 text-xs font-semibold sm:text-sm"
+            >
+              {t('tabSales')}
+            </TabsTrigger>
+            <TabsTrigger
+              value="delivery"
+              data-testid="dashboard-tab-delivery"
+              className="flex-none rounded-lg px-3.5 py-2 text-xs font-semibold sm:text-sm"
+            >
+              {t('tabDelivery')}
+              {deliveryBadgeCount > 0 && (
+                <span className="rounded-full bg-red-500/20 px-1.5 py-0.5 text-[11px] leading-none text-red-700 dark:text-red-300 tabular-nums">
+                  {deliveryBadgeCount}
+                </span>
+              )}
+            </TabsTrigger>
+          </TabsList>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {periodMode === 'day' ? (
+              <DatePickerInput
+                type="date"
+                value={selectedDate}
+                max={todayLocal}
+                onChange={(e) => e.target.value && setSelectedDate(e.target.value)}
+                className="h-9 rounded-xl border border-border bg-card ps-3 text-sm text-foreground shadow-sm focus:outline-none focus:ring-2 focus:ring-brand/30"
+                buttonClassName="rounded-e-xl"
+                aria-label={t('selectDate')}
+                pickerAriaLabel={t('openDatePicker')}
+              />
+            ) : periodMode === 'month' ? (
+              <DatePickerInput
+                type="month"
+                value={selectedMonth}
+                max={todayLocal.slice(0, 7)}
+                onChange={(e) => e.target.value && setSelectedMonth(e.target.value)}
+                className="h-9 rounded-xl border border-border bg-card ps-3 text-sm text-foreground shadow-sm focus:outline-none focus:ring-2 focus:ring-brand/30"
+                buttonClassName="rounded-e-xl"
+                aria-label={t('selectMonth')}
+                pickerAriaLabel={t('openMonthPicker')}
+              />
+            ) : (
+              <div className="flex flex-wrap items-center gap-2">
+                <DatePickerInput
+                  type="date"
+                  value={rangeStartDate}
+                  max={todayLocal}
+                  onChange={(e) => handleRangeStartChange(e.target.value)}
+                  className="h-9 rounded-xl border border-border bg-card ps-3 text-sm text-foreground shadow-sm focus:outline-none focus:ring-2 focus:ring-brand/30"
+                  buttonClassName="rounded-e-xl"
+                  aria-label={t('periodStart')}
+                  pickerAriaLabel={t('openDatePicker')}
+                />
+                <DatePickerInput
+                  type="date"
+                  value={rangeEndDate}
+                  min={rangeStartDate}
+                  max={
+                    shiftDate(rangeStartDate, 92) < todayLocal
+                      ? shiftDate(rangeStartDate, 92)
+                      : todayLocal
+                  }
+                  onChange={(e) => handleRangeEndChange(e.target.value)}
+                  className="h-9 rounded-xl border border-border bg-card ps-3 text-sm text-foreground shadow-sm focus:outline-none focus:ring-2 focus:ring-brand/30"
+                  buttonClassName="rounded-e-xl"
+                  aria-label={t('periodEnd')}
+                  pickerAriaLabel={t('openDatePicker')}
+                />
+              </div>
+            )}
+
+            <div
+              className="flex h-9 rounded-xl border border-border bg-card p-1 shadow-sm"
+              role="group"
+              aria-label={t('periodView')}
+            >
+              {(['day', 'month', 'range'] as const).map((mode) => (
+                <button
+                  key={mode}
+                  type="button"
+                  onClick={() => setPeriodMode(mode)}
+                  className={`min-w-14 rounded-lg px-2.5 text-xs font-medium transition-colors sm:text-sm ${periodMode === mode ? 'bg-foreground text-background shadow-sm' : 'text-muted-foreground hover:bg-muted'}`}
+                  aria-pressed={periodMode === mode}
+                >
+                  {t(mode)}
+                </button>
+              ))}
+            </div>
+
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={isExporting}
+                  className="h-9 rounded-xl bg-card px-3.5 shadow-sm"
+                  title={t('exportSales')}
+                >
+                  <Download size={14} />
+                  {t('exportSales')}
+                  <ChevronDown size={14} />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className="w-48">
+                <DropdownMenuItem onSelect={() => exportDailySales('xlsx')}>
+                  <FileSpreadsheet size={14} />
+                  {t('exportXlsx')}
+                </DropdownMenuItem>
+                <DropdownMenuItem onSelect={() => exportDailySales('csv')}>
+                  <FileText size={14} />
+                  {t('exportCsv')}
+                </DropdownMenuItem>
+                <DropdownMenuItem onSelect={() => exportDailySales('pdf')}>
+                  <FileText size={14} />
+                  {t('exportPdf')}
+                </DropdownMenuItem>
+                {canSendDailySalesWhatsApp && (
+                  <DropdownMenuItem onSelect={() => setDailySalesWhatsAppOpen(true)}>
+                    <MessageCircle size={14} className="text-emerald-500" />
+                    {t('sendViaWhatsApp')}
+                  </DropdownMenuItem>
+                )}
+                <DropdownMenuItem onSelect={() => exportDailyInvoices()}>
+                  <FileText size={14} />
+                  {t('exportInvoicesPdf')}
+                </DropdownMenuItem>
+                <DropdownMenuSeparator />
+                <DropdownMenuLabel>{t('exportCustomerSales')}</DropdownMenuLabel>
+                <DropdownMenuItem onSelect={() => exportCustomerSales('xlsx')}>
+                  <FileSpreadsheet size={14} />
+                  {t('exportXlsx')}
+                </DropdownMenuItem>
+                <DropdownMenuItem onSelect={() => exportCustomerSales('csv')}>
+                  <FileText size={14} />
+                  {t('exportCsv')}
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </div>
+        </div>
+
+        {loading ? (
+          <div
+            className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4"
+            role="status"
+            aria-live="polite"
+          >
+            <span className="sr-only">{tCommon('loading')}</span>
+            {[0, 1, 2, 3].map((item) => (
+              <div
+                key={item}
+                aria-hidden="true"
+                className="h-32 animate-pulse rounded-2xl border border-border bg-card/70"
+              />
+            ))}
+          </div>
+        ) : (
+          <>
+            <TabsContent value="overview" className="mt-0">
+              <DashboardOverviewTab
+                primaryTiles={primaryTiles}
+                secondaryMetrics={secondaryMetrics}
+                canViewFinancials={canViewFinancials}
+                financialSummary={financialSummary}
+                recentOrders={recentOrders}
+                topProducts={topProducts}
+                paymentMethods={paymentMethods}
+                paymentMethodsTotal={paymentMethodsTotal}
+                deliverySummary={deliverySummary}
+                priceExceptionsCount={priceExceptionsCount}
+                priceExceptionsTotal={priceExceptionsTotal}
+                periodMode={periodMode}
+                isToday={isToday}
+                selectedDate={selectedDate}
+                fmt={fmt}
+                fmtFinancial={fmtFinancial}
+                onSelectTab={setActiveTab}
+              />
+            </TabsContent>
+
+            <TabsContent value="operations" className="mt-0">
+              <DashboardOperationsTab
+                periodMode={periodMode}
+                rangeStartDate={range.startDate}
+                rangeEndDate={range.endDate}
+                locale={locale}
+                insights={insights}
+                activeDayNumber={activeDayForSelectedDate?.day_number ?? null}
+                activeDayOpenedBy={activeDayForSelectedDate?.opened_by_name ?? null}
+                hasCurrentOpenDay={Boolean(businessDay.currentDay)}
+                dayClosed={dayShiftsState.dayClosed}
+                dayZNumber={dayShiftsState.dayZNumber}
+                selectedDayShifts={selectedDayShifts}
+                selectedDayShiftsSummary={selectedDayShiftsSummary}
+                minorFactor={minorFactor}
+                fmt={fmt}
+                canCloseDay={canCloseDay}
+                canUseShift={canUseShift}
+                printingShiftClosureId={printingShiftClosureId}
+                onOpenBusinessDayModal={(mode) => void businessDay.openModal(mode)}
+                onCloseSpecificShift={(sessionId) => void handleCloseSpecificShift(sessionId)}
+                onPrintShiftClosure={(closureId) => void handlePrintShiftClosure(closureId)}
+                priceExceptionsReport={priceExceptionsReport}
+                priceExceptionsShiftId={priceExceptionsShiftId}
+                onPriceExceptionsShiftIdChange={(nextShiftId) =>
+                  setPriceExceptionsSelection({
+                    rangeKey: priceExceptionsRangeKey,
+                    shiftId: nextShiftId,
+                  })
+                }
+              />
+            </TabsContent>
+
+            <TabsContent value="sales" className="mt-0">
+              <DashboardSalesTab
+                canViewFinancials={canViewFinancials}
+                financialSummary={financialSummary}
+                topProducts={topProducts}
+                insights={insights}
+                periodMode={periodMode}
+                isToday={isToday}
+                fmt={fmt}
+                formatDateTime={formatDateTime}
+              />
+            </TabsContent>
+
+            <TabsContent value="delivery" className="mt-0">
+              <DeliveryOrdersReportCard
+                summary={deliverySummary}
+                fmtFinancial={fmtFinancial}
+                formatDateTime={formatDateTime}
+                periodMode={periodMode}
+                selectedDate={selectedDate}
+                modeFilter={deliveryModeFilter}
+                onModeFilterChange={setDeliveryModeFilter}
+                completedOnly={deliveryCompletedOnly}
+                onCompletedOnlyChange={setDeliveryCompletedOnly}
+              />
+            </TabsContent>
+          </>
+        )}
+      </Tabs>
+
+      {/* Modals stay mounted at page root regardless of active tab so deep links and actions always work */}
       <CashCloseModal
         model={cashClose}
         onCloseBlockingShift={
@@ -1166,706 +1212,6 @@ export default function DashboardPage() {
         onOpenChange={setDailySalesWhatsAppOpen}
         onSend={handleSendDailySalesWhatsApp}
       />
-
-      {loading ? (
-        <div
-          className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4"
-          role="status"
-          aria-live="polite"
-        >
-          <span className="sr-only">{tCommon('loading')}</span>
-          {[0, 1, 2, 3].map((item) => (
-            <div
-              key={item}
-              aria-hidden="true"
-              className="h-36 animate-pulse rounded-2xl border border-border bg-card/70"
-            />
-          ))}
-        </div>
-      ) : (
-        <>
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
-            {primaryTiles.map((tile) => (
-              <Link
-                key={tile.label}
-                href={tile.href}
-                className={`group rounded-2xl border p-5 shadow-sm transition-all hover:-translate-y-0.5 hover:shadow-md ${tile.color}`}
-              >
-                <div className="flex items-start justify-between gap-3">
-                  <span className="text-sm font-medium text-muted-foreground">{tile.label}</span>
-                  <span
-                    className={`flex size-10 shrink-0 items-center justify-center rounded-xl ${tile.iconBg}`}
-                  >
-                    <tile.icon size={19} />
-                  </span>
-                </div>
-                <p className="mt-5 text-3xl font-bold tracking-tight text-foreground">
-                  {tile.value}
-                </p>
-                <div className="mt-3 min-h-6">
-                  {tile.comparison ||
-                    (tile.meta && (
-                      <span className="text-xs font-medium text-muted-foreground">{tile.meta}</span>
-                    ))}
-                </div>
-              </Link>
-            ))}
-          </div>
-
-          {periodMode === 'day' &&
-            (activeDayForSelectedDate ||
-              selectedDayShifts.length > 0 ||
-              dayShiftsState.dayClosed) && (
-              <div className="mt-5 space-y-2">
-                {activeDayForSelectedDate ? (
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-brand/30 bg-brand/5 px-4 py-2.5 text-sm text-foreground">
-                    <div className="flex items-center gap-2 font-medium">
-                      <LockOpen size={16} className="text-brand" />
-                      <span>
-                        {t('businessDayOpenBadge', { number: activeDayForSelectedDate.day_number })}
-                      </span>
-                      <span className="text-xs text-muted-foreground">
-                        ({activeDayForSelectedDate.opened_by_name})
-                      </span>
-                    </div>
-                    {canCloseDay && (
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        className="h-8"
-                        onClick={() => void businessDay.openModal('close')}
-                      >
-                        <Lock size={13} />
-                        {t('closeBusinessDayAction', { number: activeDayForSelectedDate.day_number })}
-                      </Button>
-                    )}
-                  </div>
-                ) : (
-                  dayShiftsState.dayClosed && (
-                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 px-4 py-2.5 text-sm text-emerald-800 dark:text-emerald-200">
-                      <div className="flex items-center gap-2 font-medium">
-                        <CheckCircle2 size={16} className="text-emerald-600 dark:text-emerald-400" />
-                        <span>
-                          {t('dayClosedSuccessBanner', {
-                            zNumber: dayShiftsState.dayZNumber ?? '',
-                          })}
-                        </span>
-                      </div>
-                      {canCloseDay && !businessDay.currentDay && (
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="outline"
-                          className="h-8 border-emerald-400 bg-white/80 dark:bg-emerald-950/60"
-                          onClick={() => void businessDay.openModal('open')}
-                        >
-                          <LockOpen size={13} />
-                          {t('openBusinessDay')}
-                        </Button>
-                      )}
-                    </div>
-                  )
-                )}
-                {selectedDayShifts.length > 0 && (
-                  <DayShiftsBreakdown
-                    shifts={selectedDayShifts}
-                    summary={selectedDayShiftsSummary}
-                    minorFactor={minorFactor}
-                    fmt={fmt}
-                    onCloseOpenShift={
-                      canUseShift
-                        ? (sessionId) => void handleCloseSpecificShift(sessionId)
-                        : undefined
-                    }
-                    onPrintShiftClosure={(closureId) => void handlePrintShiftClosure(closureId)}
-                    printingShiftClosureId={printingShiftClosureId}
-                    labels={{
-                      title: t('dayShiftsTitle', {
-                        count: selectedDayShifts.length,
-                      }),
-                      subtitle: t('dayShiftsSubtitle'),
-                      empty: t('dayShiftsEmpty'),
-                      aggregatedTotal: t('dayShiftsAggregatedTotal', {
-                        count: selectedDayShifts.length,
-                      }),
-                      shiftNumber: (num) => t('shiftNumberLabel', { number: num }),
-                      statusOpen: t('shiftStatusOpen'),
-                      statusClosed: t('shiftStatusClosed'),
-                      openedBy: (name) => t('shiftOpenedBy', { name }),
-                      closedBy: (name) => t('shiftClosedBy', { name }),
-                      sales: t('shiftDetailsSales'),
-                      net: t('shiftDetailsNet'),
-                      bills: t('shiftDetailsBills'),
-                      refunds: t('shiftDetailsRefunds'),
-                      openingFloat: t('shiftDetailsFloat'),
-                      expectedCash: t('shiftDetailsExpected'),
-                      countedCash: t('shiftDetailsCounted'),
-                      variance: t('shiftDetailsVariance'),
-                      payments: t('ticketSectionPayments'),
-                      payIn: t('payIn'),
-                      payOut: t('payOut'),
-                      safeDrop: t('safeDrop'),
-                      closeShiftNow: t('closeOpenShiftNow'),
-                      printZ: t('reprintZ'),
-                    }}
-                  />
-                )}
-              </div>
-            )}
-
-          {secondaryMetrics.length > 0 && (
-            <div className="mt-5 grid grid-cols-1 overflow-hidden rounded-2xl border border-border bg-card shadow-sm sm:grid-cols-3">
-              {secondaryMetrics.map((metric, index) => (
-                <div
-                  key={metric.label}
-                  className={`flex items-center gap-3 p-4 sm:p-5 ${index > 0 ? 'border-t border-border sm:border-s-0 sm:border-t-0 sm:border-s' : ''}`}
-                >
-                  <span
-                    className={`flex size-10 shrink-0 items-center justify-center rounded-xl ${metric.iconBg}`}
-                  >
-                    <metric.icon size={18} />
-                  </span>
-                  <div className="min-w-0">
-                    <p className="text-xs font-medium text-muted-foreground">{metric.label}</p>
-                    <div className="mt-1 flex flex-wrap items-center gap-2">
-                      <p className="text-lg font-semibold text-foreground">{metric.value}</p>
-                      {metric.comparison}
-                    </div>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-
-          {canViewFinancials && financialSummary?.profitability && (
-            <div className="mt-5 grid grid-cols-1 overflow-hidden rounded-2xl border border-border bg-card shadow-sm sm:grid-cols-3">
-              <div className="flex items-center gap-3 p-4 sm:p-5">
-                <span className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-amber-100 text-amber-700 dark:bg-amber-900/50 dark:text-amber-300">
-                  <ChefHat size={18} />
-                </span>
-                <div className="min-w-0">
-                  <p className="text-xs font-medium text-muted-foreground">{t('ingredientCost')}</p>
-                  <p className="mt-1 text-lg font-semibold text-foreground">
-                    {financialSummary.profitability.ingredient_cost !== null
-                      ? fmt(Number(financialSummary.profitability.ingredient_cost))
-                      : t('costUnknown')}
-                  </p>
-                </div>
-              </div>
-              <div className="flex items-center gap-3 border-t border-border p-4 sm:border-s sm:border-t-0 sm:p-5">
-                <span className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-emerald-100 text-emerald-700 dark:bg-emerald-900/50 dark:text-emerald-300">
-                  <TrendingUp size={18} />
-                </span>
-                <div className="min-w-0">
-                  <p className="text-xs font-medium text-muted-foreground">{t('grossProfit')}</p>
-                  <p className="mt-1 text-lg font-semibold text-foreground">
-                    {financialSummary.profitability.profit !== null
-                      ? fmt(Number(financialSummary.profitability.profit))
-                      : t('costUnknown')}
-                  </p>
-                </div>
-              </div>
-              <div className="flex items-center gap-3 border-t border-border p-4 sm:border-s sm:border-t-0 sm:p-5">
-                <span className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-indigo-100 text-indigo-700 dark:bg-indigo-900/50 dark:text-indigo-300">
-                  <BarChart3 size={18} />
-                </span>
-                <div className="min-w-0">
-                  <p className="text-xs font-medium text-muted-foreground">{t('grossMargin')}</p>
-                  <div className="mt-1 flex flex-wrap items-center gap-2">
-                    <p className="text-lg font-semibold text-foreground">
-                      {financialSummary.profitability.margin_percent !== null
-                        ? `${financialSummary.profitability.margin_percent}%`
-                        : t('costUnknown')}
-                    </p>
-                    {financialSummary.profitability.cost_status === 'partial' && (
-                      <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
-                        {t('partialCost')}
-                      </span>
-                    )}
-                  </div>
-                </div>
-              </div>
-            </div>
-          )}
-
-          <DeliveryOrdersReportCard
-            summary={deliverySummary}
-            fmtFinancial={fmtFinancial}
-            formatDateTime={formatDateTime}
-            periodMode={periodMode}
-            selectedDate={selectedDate}
-          />
-
-          <div className="mt-5 grid grid-cols-1 gap-5 lg:grid-cols-2">
-            {/* Recent Orders */}
-            <div className="overflow-hidden rounded-2xl border border-border bg-card shadow-sm">
-              <div className="flex items-center justify-between gap-3 border-b border-border px-5 py-4">
-                <div className="flex items-center gap-3">
-                  <span className="flex size-9 items-center justify-center rounded-xl bg-blue-100 text-blue-700 dark:bg-blue-900/50 dark:text-blue-300">
-                    <ClipboardList size={16} />
-                  </span>
-                  <h2 className="font-semibold text-foreground">
-                    {isToday
-                      ? t('recentOrders')
-                      : periodMode === 'month'
-                        ? t('monthOrders')
-                        : t('orders')}
-                  </h2>
-                </div>
-                <Link
-                  href={
-                    periodMode === 'day'
-                      ? `/orders?tab=all&date=${encodeURIComponent(selectedDate)}`
-                      : '/orders'
-                  }
-                  className="flex items-center gap-1 text-xs text-brand hover:text-brand-hover font-medium"
-                >
-                  {t('viewAll')} <ArrowRight size={12} className="rtl-flip" />
-                </Link>
-              </div>
-              {recentOrders.length === 0 ? (
-                <div className="flex min-h-48 flex-col items-center justify-center px-6 py-10 text-center">
-                  <span className="mb-3 flex size-12 items-center justify-center rounded-2xl bg-muted text-muted-foreground">
-                    <ClipboardList size={23} />
-                  </span>
-                  <p className="text-sm font-medium text-foreground">{t('noOrdersYet')}</p>
-                </div>
-              ) : (
-                <div className="divide-y divide-border">
-                  {recentOrders.map((order) => (
-                    <Link
-                      key={order.id}
-                      href={
-                        periodMode === 'day'
-                          ? `/orders?tab=all&date=${encodeURIComponent(selectedDate)}`
-                          : '/orders'
-                      }
-                      className="flex items-center justify-between px-5 py-3 transition-colors hover:bg-muted/60"
-                    >
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2">
-                          <span className="text-sm font-medium text-foreground">
-                            #<Ltr>{order.order_number}</Ltr>
-                          </span>
-                          <span
-                            className={`text-xs font-medium ${orderStatusColor[order.status] || 'text-muted-foreground'}`}
-                          >
-                            {(() => {
-                              const k = (
-                                ORDER_STATUS_LABEL_KEYS as Record<string, OrdersKey | undefined>
-                              )[order.status];
-                              return k ? tOrders(k) : order.status;
-                            })()}
-                          </span>
-                        </div>
-                        <p className="text-xs text-muted-foreground truncate">
-                          {order.customer_name || order.table_name || t('walkIn')}
-                        </p>
-                      </div>
-                      <span className="text-sm font-semibold text-foreground shrink-0">
-                        {fmt(Number(order.total))}
-                      </span>
-                    </Link>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            {/* Top Products Today */}
-            <div className="overflow-hidden rounded-2xl border border-border bg-card shadow-sm">
-              <div className="flex items-center justify-between gap-3 border-b border-border px-5 py-4">
-                <div className="flex items-center gap-3">
-                  <span className="flex size-9 items-center justify-center rounded-xl bg-emerald-100 text-emerald-700 dark:bg-emerald-900/50 dark:text-emerald-300">
-                    <TrendingUp size={16} />
-                  </span>
-                  <h2 className="font-semibold text-foreground">
-                    {periodMode === 'month'
-                      ? t('topProductsMonth')
-                      : isToday
-                        ? t('topProductsToday')
-                        : t('topProducts')}
-                  </h2>
-                </div>
-                <Link
-                  href="/products"
-                  className="flex items-center gap-1 text-xs text-brand hover:text-brand-hover font-medium"
-                >
-                  {t('viewAll')} <ArrowRight size={12} className="rtl-flip" />
-                </Link>
-              </div>
-              {topProducts.length === 0 ? (
-                <div className="flex min-h-48 flex-col items-center justify-center px-6 py-10 text-center">
-                  <span className="mb-3 flex size-12 items-center justify-center rounded-2xl bg-muted text-muted-foreground">
-                    <TrendingUp size={23} />
-                  </span>
-                  <p className="text-sm font-medium text-foreground">{t('noSalesYet')}</p>
-                </div>
-              ) : (
-                <div className="divide-y divide-border">
-                  {topProducts.map((product) => (
-                    <div
-                      key={product.product_id}
-                      className="flex items-center justify-between gap-3 px-5 py-3"
-                    >
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-sm font-medium text-foreground">
-                            {product.product_name}
-                          </span>
-                          {canViewFinancials && product.cost_status === 'partial' && (
-                            <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
-                              {t('partialCost')}
-                            </span>
-                          )}
-                        </div>
-                        <p className="text-xs text-muted-foreground">
-                          {t('productSoldOrders', {
-                            quantity: product.total_quantity,
-                            orders: product.order_count,
-                          })}
-                        </p>
-                      </div>
-                      <div className="shrink-0 text-end">
-                        <span className="text-sm font-semibold text-foreground">
-                          {fmt(Number(product.total_revenue))}
-                        </span>
-                        {canViewFinancials && product.cost_status && (
-                          <div className="text-xs text-muted-foreground">
-                            {product.cost_status === 'unknown' ||
-                            product.ingredient_cost === null ||
-                            product.ingredient_cost === undefined ? (
-                              <span>{t('costUnknown')}</span>
-                            ) : (
-                              <span>
-                                {t('ingredientCostLabel', {
-                                  amount: fmt(Number(product.ingredient_cost)),
-                                })}
-                                {product.profit !== null && product.profit !== undefined && (
-                                  <>
-                                    {' · '}
-                                    {t('profitMarginLabel', {
-                                      profit: fmt(Number(product.profit)),
-                                      margin:
-                                        product.margin_percent !== null &&
-                                        product.margin_percent !== undefined
-                                          ? `${product.margin_percent}%`
-                                          : '—',
-                                    })}
-                                  </>
-                                )}
-                              </span>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
-
-          <div className="mt-5">
-            <PriceExceptionsCard startDate={range.startDate} endDate={range.endDate} />
-          </div>
-
-          <div className="mt-5 grid grid-cols-1 gap-5 lg:grid-cols-2">
-            {/* Top Staff */}
-            <div className="overflow-hidden rounded-2xl border border-border bg-card shadow-sm">
-              <div className="flex items-center justify-between gap-3 border-b border-border px-5 py-4">
-                <div className="flex items-center gap-3">
-                  <span className="flex size-9 items-center justify-center rounded-xl bg-amber-100 text-amber-700 dark:bg-amber-900/50 dark:text-amber-300">
-                    <Trophy size={16} />
-                  </span>
-                  <h2 className="font-semibold text-foreground">{t('topStaff')}</h2>
-                </div>
-                {!HIDE_STAFF_SECTIONS_TEMPORARILY && (
-                  <Link
-                    href="/staff"
-                    className="flex items-center gap-1 text-xs text-brand hover:text-brand-hover font-medium"
-                  >
-                    {t('viewAll')} <ArrowRight size={12} className="rtl-flip" />
-                  </Link>
-                )}
-              </div>
-              {(insights?.topStaff.length ?? 0) === 0 ? (
-                <div className="flex min-h-48 flex-col items-center justify-center px-6 py-10 text-center">
-                  <span className="mb-3 flex size-12 items-center justify-center rounded-2xl bg-muted text-muted-foreground">
-                    <Trophy size={23} />
-                  </span>
-                  <p className="text-sm font-medium text-foreground">{t('noSalesYet')}</p>
-                </div>
-              ) : (
-                <div className="divide-y divide-border">
-                  {insights!.topStaff.map((staff) => (
-                    <div
-                      key={staff.user_id}
-                      className="flex items-center justify-between px-5 py-3"
-                    >
-                      <div className="min-w-0">
-                        <span className="text-sm font-medium text-foreground">{staff.name}</span>
-                        <p className="text-xs text-muted-foreground">
-                          {t('staffOrderCount', { orders: staff.orderCount })}
-                        </p>
-                      </div>
-                      <span className="text-sm font-semibold text-foreground shrink-0">
-                        {fmt(Number(staff.revenue))}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            {/* Top Categories */}
-            <div className="overflow-hidden rounded-2xl border border-border bg-card shadow-sm">
-              <div className="flex items-center justify-between gap-3 border-b border-border px-5 py-4">
-                <div className="flex items-center gap-3">
-                  <span className="flex size-9 items-center justify-center rounded-xl bg-violet-100 text-violet-700 dark:bg-violet-900/50 dark:text-violet-300">
-                    <Tags size={16} />
-                  </span>
-                  <h2 className="font-semibold text-foreground">{t('topCategories')}</h2>
-                </div>
-                <Link
-                  href="/products"
-                  className="flex items-center gap-1 text-xs text-brand hover:text-brand-hover font-medium"
-                >
-                  {t('viewAll')} <ArrowRight size={12} className="rtl-flip" />
-                </Link>
-              </div>
-              {(insights?.topCategories.length ?? 0) === 0 ? (
-                <div className="flex min-h-48 flex-col items-center justify-center px-6 py-10 text-center">
-                  <span className="mb-3 flex size-12 items-center justify-center rounded-2xl bg-muted text-muted-foreground">
-                    <Tags size={23} />
-                  </span>
-                  <p className="text-sm font-medium text-foreground">{t('noSalesYet')}</p>
-                </div>
-              ) : (
-                <div className="divide-y divide-border">
-                  {insights!.topCategories.map((category) => (
-                    <div
-                      key={category.category_id ?? category.name}
-                      className="flex items-center justify-between px-5 py-3"
-                    >
-                      <div className="min-w-0">
-                        <span className="text-sm font-medium text-foreground">{category.name}</span>
-                        <p className="text-xs text-muted-foreground">
-                          {t('categoryQuantitySold', { quantity: category.quantity })}
-                        </p>
-                      </div>
-                      <span className="text-sm font-semibold text-foreground shrink-0">
-                        {fmt(Number(category.revenue))}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
-
-          {periodMode === 'month' && canViewFinancials && (
-            <section className="mt-5 overflow-hidden rounded-2xl border border-border bg-card shadow-sm">
-              <div className="flex items-center justify-between gap-3 border-b border-border px-5 py-4">
-                <div>
-                  <h2 className="flex items-center gap-2 font-semibold text-foreground">
-                    <span className="flex size-9 items-center justify-center rounded-xl bg-red-100 text-red-700 dark:bg-red-900/50 dark:text-red-300">
-                      <RotateCcw size={16} />
-                    </span>
-                    {t('refundActivity')}
-                  </h2>
-                  <p className="text-xs text-muted-foreground mt-0.5">{t('refundActivityHint')}</p>
-                </div>
-                <span className="text-sm font-semibold text-red-600">
-                  {fmt(financialSummary?.refunded ?? 0)}
-                </span>
-              </div>
-              {(financialSummary?.refunds.length ?? 0) === 0 ? (
-                <p className="px-6 py-10 text-center text-sm text-muted-foreground">
-                  {t('noRefunds')}
-                </p>
-              ) : (
-                <div className="divide-y divide-border">
-                  {financialSummary!.refunds.map((refund) => (
-                    <div
-                      key={refund.id}
-                      className="grid grid-cols-1 gap-2 px-5 py-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center"
-                    >
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                          <span className="text-sm font-semibold text-foreground">
-                            {t('refundReference', {
-                              bill: refund.bill_number,
-                              order: refund.order_number,
-                            })}
-                          </span>
-                          <span className="text-xs text-muted-foreground">{refund.method}</span>
-                        </div>
-                        <p className="mt-1 text-xs text-muted-foreground">
-                          {t('refundApproved', { name: refund.approved_by_name })}
-                          {' · '}
-                          {t('refundedAt', { date: formatDateTime(refund.created_at) })}
-                          {' · '}
-                          {t('collectedAt', { date: formatDateTime(refund.paid_at) })}
-                        </p>
-                        {refund.reason && (
-                          <p className="mt-1 text-xs text-muted-foreground truncate">
-                            {refund.reason}
-                          </p>
-                        )}
-                      </div>
-                      <span className="text-base font-bold text-red-600 sm:text-end">
-                        {fmt(-Number(refund.amount))}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </section>
-          )}
-
-          <div className="mt-5 grid grid-cols-1 gap-5 lg:grid-cols-2">
-            {/* Payment Methods */}
-            <div className="overflow-hidden rounded-2xl border border-border bg-card shadow-sm">
-              <div className="flex items-center gap-3 border-b border-border px-5 py-4">
-                <span className="flex size-9 items-center justify-center rounded-xl bg-sky-100 text-sky-700 dark:bg-sky-900/50 dark:text-sky-300">
-                  <Wallet size={16} />
-                </span>
-                <h2 className="font-semibold text-foreground">{t('paymentMethods')}</h2>
-              </div>
-              <div className="p-5">
-                {paymentMethods.length === 0 ? (
-                  <div className="flex min-h-40 flex-col items-center justify-center text-center">
-                    <span className="mb-3 flex size-12 items-center justify-center rounded-2xl bg-muted text-muted-foreground">
-                      <Wallet size={23} />
-                    </span>
-                    <p className="text-sm font-medium text-foreground">{t('noPaymentsYet')}</p>
-                  </div>
-                ) : (
-                  <div className="space-y-4">
-                    {paymentMethods.map((pm) => {
-                      const meta = PAYMENT_METHODS.find((m) => m.key === pm.method);
-                      const Icon = meta?.icon ?? Wallet;
-                      const label = meta
-                        ? tPos(BUILT_IN_PAYMENT_KEYS[meta.key])
-                        : pm.method === 'wallet'
-                          ? tPos('methodWallet')
-                          : String(pm.method || tCommon('unknown'));
-                      const percent =
-                        paymentMethodsTotal > 0
-                          ? Math.max(
-                              0,
-                              Math.min(
-                                100,
-                                Math.round((Number(pm.total) / paymentMethodsTotal) * 100),
-                              ),
-                            )
-                          : 0;
-                      return (
-                        <div key={pm.method ?? 'unknown'}>
-                          <div className="mb-1.5 flex items-center justify-between gap-3">
-                            <div className="flex min-w-0 items-center gap-2">
-                              <Icon size={14} className="text-muted-foreground" />
-                              <span className="truncate text-sm font-medium text-foreground">
-                                {label}
-                              </span>
-                            </div>
-                            <span className="shrink-0 text-sm font-semibold text-foreground">
-                              {fmt(Number(pm.total))}
-                            </span>
-                          </div>
-                          <div className="flex items-center gap-2">
-                            <div className="h-2 flex-1 overflow-hidden rounded-full bg-muted">
-                              <div
-                                className="h-full rounded-full bg-brand transition-all"
-                                style={{ width: `${percent}%` }}
-                              />
-                            </div>
-                            <span className="shrink-0 text-xs text-muted-foreground">
-                              {t('paymentMethodCount', { count: pm.count, percent })}
-                            </span>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {/* Business Patterns */}
-            <div className="overflow-hidden rounded-2xl border border-border bg-card shadow-sm">
-              <div className="border-b border-border px-5 py-4">
-                <div className="flex items-center gap-3">
-                  <span className="flex size-9 items-center justify-center rounded-xl bg-fuchsia-100 text-fuchsia-700 dark:bg-fuchsia-900/50 dark:text-fuchsia-300">
-                    <BarChart3 size={16} />
-                  </span>
-                  <div>
-                    <h2 className="font-semibold text-foreground">{t('businessPatterns')}</h2>
-                    <p className="mt-0.5 text-xs text-muted-foreground">
-                      {t('businessPatternsHint', { days: insights?.windowDays ?? 30 })}
-                    </p>
-                  </div>
-                </div>
-              </div>
-              <div className="grid grid-cols-2 gap-px bg-border lg:grid-cols-4">
-                <div className="bg-card p-4">
-                  <p className="text-xs text-muted-foreground">{t('busiestHour')}</p>
-                  <p className="mt-2 text-lg font-bold text-foreground">
-                    {insights?.busiestHour
-                      ? formatHourLabel(insights.busiestHour.hour, locale)
-                      : t('notEnoughData')}
-                  </p>
-                  {insights?.busiestHour && (
-                    <p className="mt-1 text-xs text-muted-foreground">
-                      {t('ordersCount', { count: insights.busiestHour.orderCount })}
-                    </p>
-                  )}
-                </div>
-                <div className="bg-card p-4">
-                  <p className="text-xs text-muted-foreground">{t('idlestHour')}</p>
-                  <p className="mt-2 text-lg font-bold text-foreground">
-                    {insights?.idlestHour
-                      ? formatHourLabel(insights.idlestHour.hour, locale)
-                      : t('notEnoughData')}
-                  </p>
-                  {insights?.idlestHour && (
-                    <p className="mt-1 text-xs text-muted-foreground">
-                      {t('ordersCount', { count: insights.idlestHour.orderCount })}
-                    </p>
-                  )}
-                </div>
-                <div className="bg-card p-4">
-                  <p className="text-xs text-muted-foreground">{t('busiestDay')}</p>
-                  <p className="mt-2 text-lg font-bold text-foreground">
-                    {insights?.busiestDayOfWeek
-                      ? formatWeekdayLabel(insights.busiestDayOfWeek.dayIndex, locale)
-                      : t('notEnoughData')}
-                  </p>
-                  {insights?.busiestDayOfWeek && (
-                    <p className="mt-1 text-xs text-muted-foreground">
-                      {t('ordersCount', { count: insights.busiestDayOfWeek.orderCount })}
-                    </p>
-                  )}
-                </div>
-                <div className="bg-card p-4">
-                  <p className="text-xs text-muted-foreground">{t('idlestDay')}</p>
-                  <p className="mt-2 text-lg font-bold text-foreground">
-                    {insights?.idlestDayOfWeek
-                      ? formatWeekdayLabel(insights.idlestDayOfWeek.dayIndex, locale)
-                      : t('notEnoughData')}
-                  </p>
-                  {insights?.idlestDayOfWeek && (
-                    <p className="mt-1 text-xs text-muted-foreground">
-                      {t('ordersCount', { count: insights.idlestDayOfWeek.orderCount })}
-                    </p>
-                  )}
-                </div>
-              </div>
-            </div>
-          </div>
-        </>
-      )}
     </div>
   );
 }

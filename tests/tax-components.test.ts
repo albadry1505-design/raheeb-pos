@@ -471,3 +471,57 @@ test('bills without a refunded item print byte-identical tax lines on both print
   assert.equal(JSON.stringify(resolveBackendTaxComponents(document)), expected);
   assert.equal(JSON.stringify(resolveFrontendTaxComponents(document)), expected);
 });
+
+test('refunded item tax is preserved on both paths when stored tax_amount includes it', () => {
+  const withoutCharge = {
+    tax_amount: 30,
+    tax_breakdown: [],
+    items: [
+      { status: 'served', tax_snapshot: null, tax_breakdown: [{ title: 'GST', rate: 5, amount: 10 }] },
+      { status: 'refunded', tax_snapshot: null, tax_breakdown: [{ title: 'GST', rate: 5, amount: 20 }] },
+    ],
+  };
+  const expectedWithoutCharge = [{ title: 'GST', rate: 5, amount: 30 }];
+  assert.deepEqual(resolveBackendTaxComponents(withoutCharge), expectedWithoutCharge);
+  assert.deepEqual(resolveFrontendTaxComponents(withoutCharge), expectedWithoutCharge);
+
+  const chargeSnapshot = {
+    chargeKind: 'delivery',
+    lines: [{ lineId: 'charge:delivery', components: [{ label: 'Delivery Tax', rate: '5', amount: '2.00' }] }],
+  };
+  const withCharge = {
+    tax_amount: 32,
+    tax_snapshot: JSON.stringify([chargeSnapshot]),
+    items: [
+      { status: 'served', tax_snapshot: { lines: [{ lineId: 'l1', components: [{ label: 'GST', rate: '5', amount: '10.00' }] }] } },
+      { status: 'refunded', tax_snapshot: { lines: [{ lineId: 'l2', components: [{ label: 'GST', rate: '5', amount: '20.00' }] }] } },
+    ],
+  };
+  const expectedWithCharge = [
+    { title: 'GST', rate: 5, amount: 30 },
+    { title: 'Delivery Tax', rate: 5, amount: 2 },
+  ];
+  assert.deepEqual(resolveBackendTaxComponents(withCharge), expectedWithCharge);
+  assert.deepEqual(resolveFrontendTaxComponents(withCharge), expectedWithCharge);
+});
+
+test('legacy residual is not double-counted when item and charge snapshots already match tax_amount', () => {
+  const chargeSnapshot = {
+    chargeKind: 'packaging',
+    lines: [{ lineId: 'charge:packaging', components: [{ label: 'Tax A', rate: '5', amount: '2.00' }] }],
+  };
+  const document = {
+    tax_amount: 12,
+    tax_snapshot: JSON.stringify([chargeSnapshot]),
+    tax_breakdown: [
+      { title: 'Tax A', rate: 5, amount: 12 },
+      { title: 'Stale Legacy', rate: 5, amount: 12 },
+    ],
+    items: [
+      { status: 'served', tax_snapshot: { lines: [{ lineId: 'l1', components: [{ label: 'Tax A', rate: '5', amount: '10.00' }] }] } },
+    ],
+  };
+  const expected = [{ title: 'Tax A', rate: 5, amount: 12 }];
+  assert.deepEqual(resolveBackendTaxComponents(document), expected);
+  assert.deepEqual(resolveFrontendTaxComponents(document), expected);
+});

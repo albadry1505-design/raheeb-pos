@@ -10994,6 +10994,16 @@ export const MIGRATIONS: { version: number; name: string; up: () => void }[] = [
       }
     },
   },
+  {
+    version: 138,
+    name: 'add_order_delivery_customer_phone',
+    up: () => {
+      // Additive only: pre-existing delivery orders keep NULL and fall back to linked customer phone.
+      if (!getColumns(db, 'orders').includes('delivery_customer_phone')) {
+        db.exec(`ALTER TABLE orders ADD COLUMN delivery_customer_phone TEXT DEFAULT NULL`);
+      }
+    },
+  },
 ];
 
 export function backfillWhatsAppMessageAttempts(
@@ -11362,6 +11372,7 @@ function createSchema(): void {
       type TEXT DEFAULT 'takeaway',
       delivery_mode TEXT DEFAULT NULL,
       delivery_customer_name TEXT DEFAULT NULL,
+      delivery_customer_phone TEXT DEFAULT NULL,
       delivery_courier_name TEXT DEFAULT NULL,
       delivery_address TEXT DEFAULT NULL,
       delivery_zone_id TEXT DEFAULT NULL,

@@ -224,6 +224,11 @@ function nextCalendarDate(dateStr: string): string {
   return new Date(Date.UTC(y, m - 1, d + 1)).toISOString().slice(0, 10);
 }
 
+function previousCalendarDate(dateStr: string): string {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d - 1)).toISOString().slice(0, 10);
+}
+
 const wallClockFormatCache = new Map<string, Intl.DateTimeFormat>();
 
 function wallClockFormatter(timezone: string): Intl.DateTimeFormat {
@@ -439,6 +444,7 @@ function resolveScheduledEndInstant(
 function resolveShiftBusinessDate(
   clockIn: Date,
   scheduledStartTime: string | null,
+  scheduledEndTime: string | null,
   businessDayStartTime: string,
   timezone: string,
 ): string {
@@ -450,6 +456,8 @@ function resolveShiftBusinessDate(
     businessDayStartTime,
     timezone,
   );
+  const clockInMs = clockIn.getTime();
+  const earlyWindowMs = 4 * 60 * 60 * 1000;
   const nextDate = nextCalendarDate(defaultDate);
   const nextStart = resolveScheduledStartInstant(
     nextDate,
@@ -458,14 +466,39 @@ function resolveShiftBusinessDate(
     timezone,
   );
   if (currentStart && nextStart) {
-    const diffFromCurrent = clockIn.getTime() - currentStart.getTime();
-    const diffUntilNext = nextStart.getTime() - clockIn.getTime();
-    if (
-      diffUntilNext > 0 &&
-      diffUntilNext <= 4 * 60 * 60 * 1000 &&
-      diffFromCurrent > diffUntilNext
-    ) {
+    const diffFromCurrent = clockInMs - currentStart.getTime();
+    const diffUntilNext = nextStart.getTime() - clockInMs;
+    if (diffUntilNext > 0 && diffUntilNext <= earlyWindowMs && diffFromCurrent > diffUntilNext) {
       return nextDate;
+    }
+  }
+  const nearCurrentStart =
+    currentStart !== null &&
+    currentStart.getTime() - clockInMs > 0 &&
+    currentStart.getTime() - clockInMs <= earlyWindowMs;
+  if (scheduledEndTime && !nearCurrentStart) {
+    const prevDate = previousCalendarDate(defaultDate);
+    const prevStart = resolveScheduledStartInstant(
+      prevDate,
+      scheduledStartTime,
+      businessDayStartTime,
+      timezone,
+    );
+    const prevEnd = resolveScheduledEndInstant(
+      prevDate,
+      scheduledStartTime,
+      scheduledEndTime,
+      businessDayStartTime,
+      timezone,
+    );
+    if (
+      prevStart &&
+      prevEnd &&
+      prevEnd.getTime() > prevStart.getTime() &&
+      clockInMs >= prevStart.getTime() &&
+      clockInMs < prevEnd.getTime()
+    ) {
+      return prevDate;
     }
   }
   return defaultDate;
@@ -713,7 +746,7 @@ export async function punchWithPin(opts: {
   const notes = normalizeOptionalNotes(opts.notes);
   const db = getDatabase();
   const canonicalIp = normalizeIpForPinRateLimit(opts.ip);
-  const pinRateKey = `${canonicalIp}:timeclock-pin:${userId}`;
+  const pinRateKey = `${canonicalIp}:pin:${userId}`;
   const pinLockKey = `pin-user:${userId}`;
 
   const verifiedHash = await withPinVerificationLock<string>(pinLockKey, async () => {
@@ -848,6 +881,7 @@ export async function punchWithPin(opts: {
       const businessDate = resolveShiftBusinessDate(
         currentInstant,
         scheduledStartTime,
+        scheduledEndTime,
         ctx.business_day_start_time,
         ctx.timezone,
       );
@@ -1153,6 +1187,7 @@ export function createManualAttendanceLog(input: {
     const businessDate = resolveShiftBusinessDate(
       clockIn,
       scheduledStartTime,
+      scheduledEndTime,
       ctx.business_day_start_time,
       ctx.timezone,
     );
@@ -1308,6 +1343,7 @@ export function updateAttendanceLog(
     const businessDate = resolveShiftBusinessDate(
       clockIn,
       existing.scheduled_start_time ?? null,
+      existing.scheduled_end_time ?? null,
       ctx.business_day_start_time,
       ctx.timezone,
     );

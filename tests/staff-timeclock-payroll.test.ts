@@ -251,6 +251,13 @@ async function main() {
       .set(cashierAuth)
       .send({ user_id: 'barista-tc', pin: '4444' });
     assertEqualOrThrow(res.status, 429, '6th attempt locked out after 5 wrong PIN attempts');
+    const { checkLoginRateLimit, normalizeIpForPinRateLimit } = require('../main/middleware/security');
+    const sharedBucket = checkLoginRateLimit(`${normalizeIpForPinRateLimit('127.0.0.1')}:pin:barista-tc`);
+    assertEqualOrThrow(
+      sharedBucket.allowed,
+      false,
+      'timeclock-pin wrong attempts share the same lockout bucket as pin-login',
+    );
     clearLoginRateLimits();
 
     res = await request(app)
@@ -366,6 +373,103 @@ async function main() {
     assertEqualOrThrow(res.body.entry.early_leave_minutes, 0, 'overnight shift early_leave_minutes = 0');
     assertEqualOrThrow(res.body.entry.worked_minutes, 330, 'overnight shift worked_minutes = 330');
     assertEqualOrThrow(res.body.entry.pay_amount, 440, 'overnight shift pay = 5.5 * 80 = 440');
+
+    // Post-midnight overnight clock-in checks (22:00 -> 06:00) across business_day_start_time='00:00' and '04:00'
+    await request(app)
+      .patch('/api/staff/cashier-tc/compensation')
+      .set(ownerAuth)
+      .send({
+        hourly_rate: 60,
+        shift_start_time: '22:00',
+        shift_end_time: '06:00',
+        late_grace_minutes: 10,
+      });
+    db.prepare(`UPDATE settings SET value = '00:00' WHERE key = 'business_day_start_time'`).run();
+    res = await request(app)
+      .post('/api/timeclock/logs/manual')
+      .set(ownerAuth)
+      .send({
+        user_id: 'cashier-tc',
+        local_clock_in: '2026-11-15T00:05',
+        local_clock_out: '2026-11-15T04:00',
+      });
+    assertEqualOrThrow(res.status, 201, 'post-midnight 00:05 clock-in accepted');
+    assertEqualOrThrow(res.body.entry.business_date, '2026-11-14', '00:05 clock-in anchors to previous day shift');
+    assertEqualOrThrow(res.body.entry.late_minutes, 125, '00:05 on 22:00-06:00 shift is 125m late');
+    assertEqualOrThrow(res.body.entry.early_leave_minutes, 120, '04:00 on 22:00-06:00 shift is 120m early');
+
+    res = await request(app)
+      .post('/api/timeclock/logs/manual')
+      .set(ownerAuth)
+      .send({
+        user_id: 'cashier-tc',
+        local_clock_in: '2026-11-16T03:00',
+        local_clock_out: '2026-11-16T06:00',
+      });
+    assertEqualOrThrow(res.status, 201, 'post-midnight 03:00 clock-in accepted');
+    assertEqualOrThrow(res.body.entry.business_date, '2026-11-15', '03:00 clock-in anchors to previous day shift');
+    assertEqualOrThrow(res.body.entry.late_minutes, 300, '03:00 on 22:00-06:00 shift is 300m late');
+    assertEqualOrThrow(res.body.entry.early_leave_minutes, 0, '06:00 clock-out has 0 early leave');
+
+    db.prepare(`UPDATE settings SET value = '04:00' WHERE key = 'business_day_start_time'`).run();
+    res = await request(app)
+      .post('/api/timeclock/logs/manual')
+      .set(ownerAuth)
+      .send({
+        user_id: 'cashier-tc',
+        local_clock_in: '2026-11-17T00:05',
+        local_clock_out: '2026-11-17T07:30',
+      });
+    assertEqualOrThrow(res.status, 201, '00:05 clock-in with 04:00 cutoff accepted');
+    assertEqualOrThrow(res.body.entry.business_date, '2026-11-16', '00:05 with 04:00 cutoff stays on 2026-11-16');
+    assertEqualOrThrow(res.body.entry.late_minutes, 125, '00:05 with 04:00 cutoff is 125m late');
+    assertEqualOrThrow(res.body.entry.early_leave_minutes, 0, '07:30 clock-out has 0 early leave');
+
+    // Midnight-ending shift (16:00 -> 00:00) and normal day shift (08:00 -> 16:00) stay unaffected
+    await request(app)
+      .patch('/api/staff/cashier-tc/compensation')
+      .set(ownerAuth)
+      .send({
+        hourly_rate: 60,
+        shift_start_time: '16:00',
+        shift_end_time: '00:00',
+        late_grace_minutes: 0,
+      });
+    db.prepare(`UPDATE settings SET value = '00:00' WHERE key = 'business_day_start_time'`).run();
+    res = await request(app)
+      .post('/api/timeclock/logs/manual')
+      .set(ownerAuth)
+      .send({
+        user_id: 'cashier-tc',
+        local_clock_in: '2026-11-18T16:15',
+        local_clock_out: '2026-11-19T00:00',
+      });
+    assertEqualOrThrow(res.status, 201, '16:00-00:00 shift accepted');
+    assertEqualOrThrow(res.body.entry.business_date, '2026-11-18', '16:00-00:00 shift stays on 2026-11-18');
+    assertEqualOrThrow(res.body.entry.late_minutes, 15, '16:00-00:00 shift late_minutes = 15');
+    assertEqualOrThrow(res.body.entry.early_leave_minutes, 0, '16:00-00:00 shift early_leave_minutes = 0');
+
+    await request(app)
+      .patch('/api/staff/cashier-tc/compensation')
+      .set(ownerAuth)
+      .send({
+        hourly_rate: 60,
+        shift_start_time: '08:00',
+        shift_end_time: '16:00',
+        late_grace_minutes: 0,
+      });
+    res = await request(app)
+      .post('/api/timeclock/logs/manual')
+      .set(ownerAuth)
+      .send({
+        user_id: 'cashier-tc',
+        local_clock_in: '2026-11-20T08:10',
+        local_clock_out: '2026-11-20T16:00',
+      });
+    assertEqualOrThrow(res.status, 201, '08:00-16:00 shift accepted');
+    assertEqualOrThrow(res.body.entry.business_date, '2026-11-20', '08:00-16:00 shift stays on 2026-11-20');
+    assertEqualOrThrow(res.body.entry.late_minutes, 10, '08:00-16:00 shift late_minutes = 10');
+    assertEqualOrThrow(res.body.entry.early_leave_minutes, 0, '08:00-16:00 shift early_leave_minutes = 0');
 
     // Rate snapshot immutability: raising barista rate to 100 must NOT alter Nov 10-11 shifts (470 + 480 = 950)
     await request(app)

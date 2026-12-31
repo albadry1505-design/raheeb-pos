@@ -130,17 +130,25 @@ test('delivery customer name: required on delivery orders, persisted trimmed, an
       body: {
         type: 'delivery',
         delivery_customer_name: '  أحمد محمود  ',
+        delivery_customer_phone: '  01012345678  ',
         delivery_address: 'المعادي - شارع 9',
         items: [{ product_id: 'prod-1', quantity: 1 }],
       },
     });
     assert.equal(valid.status, 201, 'valid delivery order is accepted');
     assert.equal(valid.data.order.delivery_customer_name, 'أحمد محمود');
+    assert.equal(valid.data.order.delivery_customer_phone, '01012345678');
     assert.equal(
       db.prepare('SELECT delivery_customer_name FROM orders WHERE id = ?').get(valid.data.order.id)
         .delivery_customer_name,
       'أحمد محمود',
       'trimmed delivery_customer_name is stored in SQLite',
+    );
+    assert.equal(
+      db.prepare('SELECT delivery_customer_phone FROM orders WHERE id = ?').get(valid.data.order.id)
+        .delivery_customer_phone,
+      '01012345678',
+      'trimmed delivery_customer_phone is stored in SQLite',
     );
 
     // 6. Explicit blank name is still rejected even when customer_id is linked
@@ -176,6 +184,75 @@ test('delivery customer name: required on delivery orders, persisted trimmed, an
     });
     assert.equal(fallbackWithCustomer.status, 201, 'linked customer name satisfies fallback');
     assert.equal(fallbackWithCustomer.data.order.delivery_customer_name, 'سارة علي');
+    assert.equal(fallbackWithCustomer.data.order.delivery_customer_phone, '+20 01012345678');
+
+    // 7b. Missing/blank/invalid/too-long delivery_customer_phone is rejected on both private and external delivery
+    const missingPhonePrivate = await api(baseUrl, '/api/orders', {
+      method: 'POST',
+      headers: owner.authHeader,
+      body: {
+        type: 'delivery',
+        delivery_mode: 'private',
+        delivery_customer_name: 'عميل بدون هاتف',
+        items: [{ product_id: 'prod-1', quantity: 1 }],
+      },
+    });
+    assert.equal(missingPhonePrivate.status, 400);
+    assert.equal(missingPhonePrivate.data.display_code, 'delivery_customer_phone_required');
+
+    const missingPhoneExternal = await api(baseUrl, '/api/orders', {
+      method: 'POST',
+      headers: owner.authHeader,
+      body: {
+        type: 'delivery',
+        delivery_mode: 'external',
+        delivery_customer_name: 'عميل خارجي بدون هاتف',
+        delivery_courier_name: 'مندوب',
+        items: [{ product_id: 'prod-1', quantity: 1 }],
+      },
+    });
+    assert.equal(missingPhoneExternal.status, 400);
+    assert.equal(missingPhoneExternal.data.display_code, 'delivery_customer_phone_required');
+
+    const blankPhone = await api(baseUrl, '/api/orders', {
+      method: 'POST',
+      headers: owner.authHeader,
+      body: {
+        type: 'delivery',
+        customer_id: 'cust-del-1',
+        delivery_customer_name: 'سارة علي',
+        delivery_customer_phone: '   ',
+        items: [{ product_id: 'prod-1', quantity: 1 }],
+      },
+    });
+    assert.equal(blankPhone.status, 400);
+    assert.equal(blankPhone.data.display_code, 'delivery_customer_phone_required');
+
+    const wrongTypePhone = await api(baseUrl, '/api/orders', {
+      method: 'POST',
+      headers: owner.authHeader,
+      body: {
+        type: 'delivery',
+        delivery_customer_name: 'عميل',
+        delivery_customer_phone: 1012345678,
+        items: [{ product_id: 'prod-1', quantity: 1 }],
+      },
+    });
+    assert.equal(wrongTypePhone.status, 400);
+    assert.equal(wrongTypePhone.data.display_code, 'invalid_delivery_customer_phone');
+
+    const tooLongPhone = await api(baseUrl, '/api/orders', {
+      method: 'POST',
+      headers: owner.authHeader,
+      body: {
+        type: 'delivery',
+        delivery_customer_name: 'عميل',
+        delivery_customer_phone: '1'.repeat(31),
+        items: [{ product_id: 'prod-1', quantity: 1 }],
+      },
+    });
+    assert.equal(tooLongPhone.status, 400);
+    assert.equal(tooLongPhone.data.display_code, 'delivery_customer_phone_too_long');
 
     // 8. Non-delivery orders do not require it and always store NULL
     for (const type of ['dine_in', 'takeaway', 'online'] as const) {
@@ -185,6 +262,7 @@ test('delivery customer name: required on delivery orders, persisted trimmed, an
         body: {
           type,
           delivery_customer_name: 'Should Not Store',
+          delivery_customer_phone: '01099999999',
           items: [{ product_id: 'prod-1', quantity: 1 }],
         },
       });
@@ -195,6 +273,13 @@ test('delivery customer name: required on delivery orders, persisted trimmed, an
           .get(nonDelivery.data.order.id).delivery_customer_name,
         null,
         `${type} order stores NULL for delivery_customer_name`,
+      );
+      assert.equal(
+        db
+          .prepare('SELECT delivery_customer_phone FROM orders WHERE id = ?')
+          .get(nonDelivery.data.order.id).delivery_customer_phone,
+        null,
+        `${type} order stores NULL for delivery_customer_phone`,
       );
     }
   } finally {
@@ -298,6 +383,7 @@ test('delivery mode and courier: private vs external validation, DB storage, and
         type: 'delivery',
         delivery_mode: 'private',
         delivery_customer_name: 'كريم حسن',
+        delivery_customer_phone: '01122334455',
         delivery_address: 'شبرا',
         items: [{ product_id: 'prod-1', quantity: 1 }],
       },
@@ -305,7 +391,7 @@ test('delivery mode and courier: private vs external validation, DB storage, and
     assert.equal(privateOrder.status, 201, 'private delivery succeeds without courier name');
     const privateRow = db
       .prepare(
-        'SELECT delivery_mode, delivery_customer_name, delivery_courier_name, delivery_address FROM orders WHERE id = ?',
+        'SELECT delivery_mode, delivery_customer_name, delivery_customer_phone, delivery_courier_name, delivery_address FROM orders WHERE id = ?',
       )
       .get(privateOrder.data.order.id);
     assert.deepEqual(
@@ -313,12 +399,13 @@ test('delivery mode and courier: private vs external validation, DB storage, and
       {
         delivery_mode: 'private',
         delivery_customer_name: 'كريم حسن',
+        delivery_customer_phone: '01122334455',
         delivery_courier_name: null,
         delivery_address: 'شبرا',
       },
     );
 
-    // 6. External delivery persists mode, customer name, courier name, address, and note
+    // 6. External delivery persists mode, customer name, customer phone, courier name, address, and note
     const externalOrder = await api(baseUrl, '/api/orders', {
       method: 'POST',
       headers: owner.authHeader,
@@ -326,6 +413,7 @@ test('delivery mode and courier: private vs external validation, DB storage, and
         type: 'delivery',
         delivery_mode: 'external',
         delivery_customer_name: 'منى سعيد',
+        delivery_customer_phone: '+20 122 334 4556',
         delivery_courier_name: '  محمود المندوب  ',
         delivery_address: 'الدقي - شارع مصدق',
         delivery_note: 'اتصل قبل الوصول',
@@ -335,7 +423,7 @@ test('delivery mode and courier: private vs external validation, DB storage, and
     assert.equal(externalOrder.status, 201, 'external delivery with courier name succeeds');
     const externalRow = db
       .prepare(
-        'SELECT delivery_mode, delivery_customer_name, delivery_courier_name, delivery_address, delivery_note FROM orders WHERE id = ?',
+        'SELECT delivery_mode, delivery_customer_name, delivery_customer_phone, delivery_courier_name, delivery_address, delivery_note FROM orders WHERE id = ?',
       )
       .get(externalOrder.data.order.id);
     assert.deepEqual(
@@ -343,6 +431,7 @@ test('delivery mode and courier: private vs external validation, DB storage, and
       {
         delivery_mode: 'external',
         delivery_customer_name: 'منى سعيد',
+        delivery_customer_phone: '+20 122 334 4556',
         delivery_courier_name: 'محمود المندوب',
         delivery_address: 'الدقي - شارع مصدق',
         delivery_note: 'اتصل قبل الوصول',
@@ -388,6 +477,15 @@ test('delivery mode and courier: private vs external validation, DB storage, and
     assert.equal(searchByCustomer.status, 200);
     assert.equal(searchByCustomer.data.orders.length, 1);
     assert.equal(searchByCustomer.data.orders[0].id, privateOrder.data.order.id);
+
+    const searchByPhone = await api(
+      baseUrl,
+      `/api/orders?search=${encodeURIComponent('1223344556')}`,
+      { headers: owner.authHeader },
+    );
+    assert.equal(searchByPhone.status, 200);
+    assert.equal(searchByPhone.data.orders.length, 1);
+    assert.equal(searchByPhone.data.orders[0].id, externalOrder.data.order.id);
 
     const invalidFilter = await api(baseUrl, '/api/orders?delivery_mode=unknown', {
       headers: owner.authHeader,
@@ -437,6 +535,7 @@ test('delivery customer name: redacted from cloud sync outbox and resolved by sl
         type: 'delivery',
         delivery_mode: 'external',
         delivery_customer_name: 'محمد طارق',
+        delivery_customer_phone: '01555667788',
         delivery_courier_name: 'ياسر المندوب',
         delivery_address: 'مدينة نصر',
         items: [{ product_id: 'prod-1', quantity: 1 }],
@@ -449,23 +548,27 @@ test('delivery customer name: redacted from cloud sync outbox and resolved by sl
     assert.ok(outbox, 'cloud sync queued an order snapshot');
     const payload = JSON.parse(outbox.payload);
     assert.ok(!('delivery_customer_name' in payload), 'delivery_customer_name is redacted');
+    assert.ok(!('delivery_customer_phone' in payload), 'delivery_customer_phone is redacted');
     assert.ok(!('delivery_courier_name' in payload), 'delivery_courier_name is redacted');
     assert.ok(!JSON.stringify(payload).includes('محمد طارق'), 'no fragment leaks in outbox');
+    assert.ok(!JSON.stringify(payload).includes('01555667788'), 'no phone fragment leaks in outbox');
     assert.ok(!JSON.stringify(payload).includes('ياسر المندوب'), 'no courier fragment leaks in outbox');
 
-    // Delivery slip resolves delivery_customer_name when contact.name is empty
+    // Delivery slip resolves delivery_customer_name and delivery_customer_phone when contact is empty
     const slipData = buildDeliverySlipPrintData(
       {
         order_number: created.data.order.order_number,
         created_at: created.data.order.created_at,
         type: 'delivery',
         delivery_customer_name: 'محمد طارق',
+        delivery_customer_phone: '01555667788',
         delivery_address: 'مدينة نصر',
       },
       created.data.order.items,
       { name: '', phone: '', address: 'مدينة نصر' },
     );
     assert.equal(slipData.contact.name, 'محمد طارق');
+    assert.equal(slipData.contact.phone, '01555667788');
 
     // KOT resolves delivery_customer_name even without linked customer
     const kotData = buildKotPrintData(
@@ -493,31 +596,36 @@ test('delivery customer name: cart store and POS UI enforce required input on de
   useCartStore.getState().setOrderType('delivery');
   assert.equal(useCartStore.getState().deliveryMode, 'private');
   assert.equal(useCartStore.getState().deliveryCustomerName, '');
+  assert.equal(useCartStore.getState().deliveryCustomerPhone, '');
   assert.equal(useCartStore.getState().deliveryCourierName, '');
 
   useCartStore.getState().setDeliveryCustomerName('خالد سمير');
+  useCartStore.getState().setDeliveryCustomerPhone('01098765432');
   useCartStore.getState().setDeliveryMode('external');
   useCartStore.getState().setDeliveryCourierName('عمر المندوب');
   assert.equal(useCartStore.getState().deliveryMode, 'external');
   assert.equal(useCartStore.getState().deliveryCustomerName, 'خالد سمير');
+  assert.equal(useCartStore.getState().deliveryCustomerPhone, '01098765432');
   assert.equal(useCartStore.getState().deliveryCourierName, 'عمر المندوب');
 
   const fp = JSON.parse(buildCartFingerprintFromState(useCartStore.getState(), []));
   assert.equal(fp.delivery_mode, 'external');
   assert.equal(fp.delivery_customer_name, 'خالد سمير');
+  assert.equal(fp.delivery_customer_phone, '01098765432');
   assert.equal(fp.delivery_courier_name, 'عمر المندوب');
 
-  // Switching back to private clears courier name
+  // Switching back to private keeps the optional courier name
   useCartStore.getState().setDeliveryMode('private');
-  assert.equal(useCartStore.getState().deliveryCourierName, '');
+  assert.equal(useCartStore.getState().deliveryCourierName, 'عمر المندوب');
 
   // Switching away from delivery clears delivery fields
   useCartStore.getState().setOrderType('takeaway');
   assert.equal(useCartStore.getState().deliveryMode, 'private');
   assert.equal(useCartStore.getState().deliveryCustomerName, '');
+  assert.equal(useCartStore.getState().deliveryCustomerPhone, '');
   assert.equal(useCartStore.getState().deliveryCourierName, '');
 
-  // Selecting a linked customer prefills deliveryCustomerName when switching to delivery
+  // Selecting a linked customer prefills deliveryCustomerName and deliveryCustomerPhone when switching to delivery
   useCartStore.getState().setCustomer({
     id: 'c1',
     name: 'ليلى حسن',
@@ -527,6 +635,7 @@ test('delivery customer name: cart store and POS UI enforce required input on de
   });
   useCartStore.getState().setOrderType('delivery');
   assert.equal(useCartStore.getState().deliveryCustomerName, 'ليلى حسن');
+  assert.equal(useCartStore.getState().deliveryCustomerPhone, '01000000000');
 
   // Verify translation keys exist across all bundled locale files
   const messagesDir = path.join(__dirname, '../frontend/src/lib/i18n/messages');
@@ -539,6 +648,9 @@ test('delivery customer name: cart store and POS UI enforce required input on de
       'deliveryCustomerName',
       'deliveryCustomerNamePlaceholder',
       'deliveryCustomerNameRequired',
+      'deliveryCustomerPhone',
+      'deliveryCustomerPhonePlaceholder',
+      'deliveryCustomerPhoneRequired',
       'deliveryCourierName',
       'deliveryCourierNamePlaceholder',
       'deliveryCourierNameRequired',
@@ -555,6 +667,7 @@ test('delivery customer name: cart store and POS UI enforce required input on de
       'allDeliveryModes',
       'filterByDeliveryMode',
       'deliveryCustomer',
+      'deliveryPhone',
       'deliveryCourier',
       'deliveryAddressLabel',
       'deliveryNoteLabel',
@@ -573,6 +686,7 @@ test('delivery customer name: cart store and POS UI enforce required input on de
   );
   assert.ok(cartPanelSrc.includes('pos-delivery-mode-toggle'));
   assert.ok(cartPanelSrc.includes('pos-delivery-customer-name-inline-input'));
+  assert.ok(cartPanelSrc.includes('pos-delivery-customer-phone-inline-input'));
   assert.ok(cartPanelSrc.includes('pos-delivery-courier-name-inline-input'));
   assert.ok(cartPanelSrc.includes('aria-required="true"'));
 
@@ -582,6 +696,7 @@ test('delivery customer name: cart store and POS UI enforce required input on de
   );
   assert.ok(drawerSrc.includes('pos-delivery-mode-drawer-toggle'));
   assert.ok(drawerSrc.includes('pos-delivery-customer-name-input'));
+  assert.ok(drawerSrc.includes('pos-delivery-customer-phone-input'));
   assert.ok(drawerSrc.includes('pos-delivery-courier-name-input'));
   assert.ok(drawerSrc.includes('aria-required="true"'));
 
@@ -590,6 +705,7 @@ test('delivery customer name: cart store and POS UI enforce required input on de
     'utf8',
   );
   assert.ok(posPageSrc.includes("cart.orderType === 'delivery' && !cart.deliveryCustomerName.trim()"));
+  assert.ok(posPageSrc.includes("cart.orderType === 'delivery' && !cart.deliveryCustomerPhone.trim()"));
   assert.ok(posPageSrc.includes("cart.deliveryMode === 'external'"));
   assert.ok(posPageSrc.includes('!cart.deliveryCourierName.trim()'));
 

@@ -7,7 +7,7 @@ import api from '@/lib/api';
 import { useFormatCurrency } from '@/hooks/useFormatCurrency';
 import { useFormatDate } from '@/hooks/useFormatDate';
 
-interface PriceExceptionRow {
+export interface PriceExceptionRow {
   order_id: number;
   order_number: string;
   item_id: number;
@@ -21,50 +21,70 @@ interface PriceExceptionRow {
   changed_at: string;
 }
 
-interface ShiftOption {
+export interface PriceExceptionShiftOption {
   id: number;
   opened_by_name: string;
   opened_at: string;
   closed_at: string | null;
 }
 
-interface PriceExceptionsReport {
-  shifts: ShiftOption[];
+export interface PriceExceptionsReport {
+  shifts: PriceExceptionShiftOption[];
   count: number;
   complimentaryCount: number;
   totalDifference: number;
   rows: PriceExceptionRow[];
 }
 
+interface PriceExceptionsCardProps {
+  startDate: string;
+  endDate: string;
+  report?: PriceExceptionsReport | null;
+  shiftId?: string;
+  onShiftIdChange?: (nextShiftId: string) => void;
+}
+
 /** End-of-day list of manually overridden item prices for the selected report range. */
 export function PriceExceptionsCard({
   startDate,
   endDate,
-}: {
-  startDate: string;
-  endDate: string;
-}) {
+  report: controlledReport,
+  shiftId: controlledShiftId,
+  onShiftIdChange,
+}: PriceExceptionsCardProps) {
   const t = useTranslations('dashboard');
   const fmt = useFormatCurrency();
   const { formatDateTime } = useFormatDate();
-  const [report, setReport] = useState<PriceExceptionsReport | null>(null);
+  const isControlled = controlledReport !== undefined;
+  const [internalReport, setInternalReport] = useState<PriceExceptionsReport | null>(null);
   const rangeKey = `${startDate}:${endDate}`;
   const [selection, setSelection] = useState({ rangeKey, shiftId: '' });
-  const shiftId = selection.rangeKey === rangeKey ? selection.shiftId : '';
+  const internalShiftId = selection.rangeKey === rangeKey ? selection.shiftId : '';
+  const shiftId = controlledShiftId ?? internalShiftId;
+  const report = isControlled ? controlledReport : internalReport;
 
   useEffect(() => {
+    if (isControlled) return;
     const controller = new AbortController();
     api
       .get('/reports/price-exceptions', {
-        params: { start_date: startDate, end_date: endDate, shift_id: shiftId || undefined },
+        params: { start_date: startDate, end_date: endDate, shift_id: internalShiftId || undefined },
         signal: controller.signal,
       })
-      .then((res) => setReport(res.data.priceExceptions ?? null))
+      .then((res) => setInternalReport(res.data.priceExceptions ?? null))
       .catch(() => {
-        if (!controller.signal.aborted) setReport(null);
+        if (!controller.signal.aborted) setInternalReport(null);
       });
     return () => controller.abort();
-  }, [startDate, endDate, shiftId]);
+  }, [isControlled, startDate, endDate, internalShiftId]);
+
+  const handleShiftChange = (nextShiftId: string) => {
+    if (onShiftIdChange) {
+      onShiftIdChange(nextShiftId);
+    } else {
+      setSelection({ rangeKey, shiftId: nextShiftId });
+    }
+  };
 
   if (!report) return null;
 
@@ -81,7 +101,7 @@ export function PriceExceptionsCard({
           <select
             aria-label={t('priceExceptionsShift')}
             value={shiftId}
-            onChange={(event) => setSelection({ rangeKey, shiftId: event.target.value })}
+            onChange={(event) => handleShiftChange(event.target.value)}
             className="rounded-lg border border-border bg-background px-2 py-1 text-xs"
           >
             <option value="">{t('priceExceptionsAllShifts')}</option>

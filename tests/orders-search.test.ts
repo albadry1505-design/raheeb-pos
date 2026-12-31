@@ -321,6 +321,7 @@ test('OrdersPage renders Load More and fetches the next page when search is empt
     '@/lib/countries': {
       getCurrencySymbol: () => '$',
       getCountryByCode: () => ({ locale: 'en-US' }),
+      getCurrencyMinorUnitFactor: () => 100,
     },
     '@/lib/whatsapp-share': {
       sendBillViaFlo: async () => undefined,
@@ -753,6 +754,7 @@ test('FloorplanEditor View order navigates to /orders?table=<id> and OrdersPage 
       getCurrencySymbol: () => '$',
       getCountryByCode: () => ({ locale: 'en-US' }),
       countryName: () => 'United States',
+      getCurrencyMinorUnitFactor: () => 100,
     },
     '@/lib/whatsapp-share': {
       sendBillViaFlo: async () => undefined,
@@ -1579,6 +1581,7 @@ test('OrdersPage unified tabs, conditional table filter, clear filters, cross-ta
       getCurrencySymbol: () => '$',
       getCountryByCode: () => ({ locale: 'en-US' }),
       countryName: () => 'United States',
+      getCurrencyMinorUnitFactor: () => 100,
     },
     '@/lib/whatsapp-share': { sendBillViaFlo: async () => undefined },
     '@/lib/printer/warnings-toast': { showPrintWarningsToast: () => undefined },

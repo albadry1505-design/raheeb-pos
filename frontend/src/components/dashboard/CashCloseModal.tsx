@@ -33,6 +33,7 @@ import {
 } from 'lucide-react';
 import type { CashCloseModel } from '@/hooks/useCashClose';
 import { DayShiftsBreakdown } from '@/components/dashboard/DayShiftsBreakdown';
+import { DeliveryReportPrintButtons } from '@/components/dashboard/DeliveryReportPrintButtons';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -332,6 +333,10 @@ export function CashCloseModal({
                       </div>
                     )}
                     <div className="flex justify-end">{exportMenu('x')}</div>
+                    <DeliveryReportPrintButtons
+                      date={xReport.businessDate || businessDate}
+                      disabled={submittingClose || printingZ}
+                    />
                     {(xReport.alreadyClosed || alreadyClosedOverride) && (
                       <div className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-800">
                         <AlertTriangle size={16} className="shrink-0 mt-0.5" />
@@ -390,21 +395,51 @@ export function CashCloseModal({
                         </div>
                       </div>
                     )}
-                    {xReport.unpaidOrders && xReport.unpaidOrders.count > 0 && (
-                      <div className="flex items-start gap-2 rounded-lg border border-amber-200 dark:border-amber-800/60 bg-amber-50/70 dark:bg-amber-950/30 p-3 text-xs text-amber-900 dark:text-amber-200">
-                        <AlertTriangle size={15} className="shrink-0 mt-0.5 text-amber-600" />
-                        <div>
-                          <p className="font-medium">
-                            {t('dayCloseUnpaidWarningTitle', { count: xReport.unpaidOrders.count })}
-                          </p>
-                          <p className="text-amber-800 dark:text-amber-300 mt-0.5">
-                            {t('dayCloseUnpaidWarningHint', {
-                              amount: fmt(xReport.unpaidOrders.pending_cents / minorFactor),
-                            })}
-                          </p>
+                    {((xReport.unpaidOrders?.count ?? 0) > 0 ||
+                      (xReport.unpaidCarryover?.count ?? 0) > 0) && (() => {
+                      const inPeriodCount = xReport.unpaidOrders?.count ?? 0;
+                      const inPeriodCents = xReport.unpaidOrders?.pending_cents ?? 0;
+                      const carryoverCount = xReport.unpaidCarryover?.count ?? 0;
+                      const carryoverCents = xReport.unpaidCarryover?.pending_cents ?? 0;
+                      const totalCount = inPeriodCount + carryoverCount;
+                      const totalCents = inPeriodCents + carryoverCents;
+                      return (
+                        <div className="flex items-start gap-2 rounded-lg border border-amber-200 dark:border-amber-800/60 bg-amber-50/70 dark:bg-amber-950/30 p-3 text-xs text-amber-900 dark:text-amber-200">
+                          <AlertTriangle size={15} className="shrink-0 mt-0.5 text-amber-600" />
+                          <div className="space-y-1">
+                            <p className="font-medium">
+                              {t('dayCloseUnpaidWarningTitle', { count: totalCount })}
+                            </p>
+                            <p className="text-amber-800 dark:text-amber-300">
+                              {t('dayCloseUnpaidWarningHint', {
+                                amount: fmt(totalCents / minorFactor),
+                              })}
+                            </p>
+                            <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[11px]">
+                              <span>
+                                {t('unpaidInPeriodLabel')}:{' '}
+                                <strong className="tabular-nums">
+                                  <Ltr>{fmt(inPeriodCents / minorFactor)}</Ltr>
+                                </strong>{' '}
+                                ({inPeriodCount})
+                              </span>
+                              {carryoverCount > 0 && (
+                                <span>
+                                  {t('unpaidCarryoverLabel')}:{' '}
+                                  <strong className="tabular-nums">
+                                    <Ltr>{fmt(carryoverCents / minorFactor)}</Ltr>
+                                  </strong>{' '}
+                                  ({carryoverCount})
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[11px] text-amber-800 dark:text-amber-300">
+                              {t('unpaidSettlementDayNote')}
+                            </p>
+                          </div>
                         </div>
-                      </div>
-                    )}
+                      );
+                    })()}
                     {/* Two hero numbers, then a flat methods list. No inputs
                   here: counting is step 2. */}
                     <div className="grid grid-cols-2 gap-3">
@@ -738,6 +773,10 @@ export function CashCloseModal({
                     {t('billsCount', { count: closedZ.bill_count })}
                   </p>
                 </div>
+                <DeliveryReportPrintButtons
+                  closureId={closedZ.id}
+                  disabled={submittingClose || printingZ}
+                />
                 {effectiveDayShifts.length > 0 && (
                   <DayShiftsBreakdown
                     shifts={effectiveDayShifts}

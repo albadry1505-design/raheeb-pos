@@ -17,9 +17,12 @@ import {
   withTxn,
 } from '../db';
 import { requirePermission } from '../services/authorization';
-import { shiftUnpaidBillsInWindow } from '../services/cash-day-close-guards';
+import {
+  findUnpaidCarryoverSummary,
+  shiftUnpaidBillsInWindow,
+} from '../services/cash-day-close-guards';
 import { manualDayPredicate, type ManualDayWindow } from '../services/business-day-attribution';
-import { listOpenSessions } from '../services/shift-session-gate';
+import { listOpenSessions, NO_CASH_SESSION_ID } from '../services/shift-session-gate';
 import {
   summarizeDayShifts,
   type DayShiftDetail,
@@ -123,7 +126,7 @@ function listDrawerMovementsForWindow(
     .all(window) as Parameters<typeof computePeriodAggregates>[3];
 }
 
-function aggregateManualBusinessDay(
+export function aggregateManualBusinessDay(
   db: ReturnType<typeof getDatabase>,
   day: BusinessDayRow,
   asOf: string,
@@ -137,18 +140,27 @@ function aggregateManualBusinessDay(
     start: sameSecondAsPriorClose ? addOneSecondSqlTimestamp(day.opened_at) : day.opened_at,
     end: addOneSecondSqlTimestamp(asOf),
   };
+  const hasRecordedDayFloat = Boolean(
+    db
+      .prepare(
+        `SELECT 1 FROM cash_drawer_movements
+         WHERE business_day_id = ? AND movement_type = 'opening_float'
+         LIMIT 1`,
+      )
+      .get(day.id),
+  );
   return computePeriodAggregates(
     db,
     window.start,
     window.end,
     listDrawerMovementsForWindow(db, window),
-    day.opening_float_cents > 0 ? day.opening_float_cents : null,
+    !hasRecordedDayFloat && day.opening_float_cents > 0 ? day.opening_float_cents : null,
     undefined,
     day.id,
   );
 }
 
-function getShiftsForBusinessDay(
+export function getShiftsForBusinessDay(
   db: ReturnType<typeof getDatabase>,
   day: BusinessDayRow,
   asOf: string,
@@ -346,12 +358,14 @@ function buildBusinessDayPayload(db: ReturnType<typeof getDatabase>, day: Busine
       dayShiftsSummary: shiftsReport.summary,
       openShifts: [],
       unpaidOrders: null,
+      unpaidCarryover: null,
     };
   }
 
   const aggregates = aggregateManualBusinessDay(db, day, asOf);
   const expectedCashCents = expectedCashFromAggregates(aggregates);
   const unpaidOrders = shiftUnpaidBillsInWindow(db, day.opened_at, asOf);
+  const unpaidCarryover = findUnpaidCarryoverSummary(db, day.opened_at);
 
   return {
     ...day,
@@ -382,6 +396,7 @@ function buildBusinessDayPayload(db: ReturnType<typeof getDatabase>, day: Busine
       opened_at: s.opened_at,
     })),
     unpaidOrders,
+    unpaidCarryover,
   };
 }
 
@@ -509,6 +524,20 @@ router.post('/open', requirePermission('cash.day-close'), (req: Request, res: Re
           notes,
         );
       const dayId = Number(insert.lastInsertRowid);
+      if (openingFloatCents > 0) {
+        const openBusinessDate = localDateInTimezone(
+          new Date(),
+          tenantTimezone(),
+          tenantBusinessDayStartTime(db),
+        );
+        db.prepare(
+          `
+          INSERT INTO cash_drawer_movements (
+            business_date, movement_type, amount_cents, reason, created_by, created_at, cash_session_id, business_day_id
+          ) VALUES (?, 'opening_float', ?, 'Business day opening float', ?, ?, ?, ?)
+        `,
+        ).run(openBusinessDate, openingFloatCents, openedBy, openedAt, NO_CASH_SESSION_ID, dayId);
+      }
       return db.prepare(`SELECT * FROM business_days WHERE id = ?`).get(dayId) as BusinessDayRow;
     });
 

@@ -1097,7 +1097,13 @@ export const usePrinterStore = create<PrinterState>()(
           throw new PrintCancelledOnTenantChangeError();
         };
         try {
-          reservedPopup = printerService.reserveBrowserPrintWindow();
+          const needsPopup =
+            get().printMethod === 'browser' ||
+            (get().printMethod === 'escpos' &&
+              !initialPrinter &&
+              !printerService.isConnected &&
+              get().status !== 'connecting');
+          reservedPopup = needsPopup ? printerService.reserveBrowserPrintWindow() : null;
           const {
             printerUseUnicode,
             printerArabicShaping,
@@ -1121,6 +1127,7 @@ export const usePrinterStore = create<PrinterState>()(
               ? {
                   ...contact,
                   name: contact.name || orderForPrint.delivery_customer_name || '',
+                  phone: contact.phone || orderForPrint.delivery_customer_phone || '',
                 }
               : {
                   ...contact,
@@ -1145,6 +1152,8 @@ export const usePrinterStore = create<PrinterState>()(
             order_number: String(orderForPrint.order_number ?? ''),
             created_at: String(orderForPrint.created_at ?? ''),
             type: String((orderForPrint as { type?: string }).type ?? ''),
+            delivery_customer_name: orderForPrint.delivery_customer_name ?? null,
+            delivery_customer_phone: orderForPrint.delivery_customer_phone ?? null,
             special_instructions: orderForPrint.special_instructions ?? null,
             delivery_note: orderForPrint.delivery_note ?? null,
           };
@@ -1206,12 +1215,6 @@ export const usePrinterStore = create<PrinterState>()(
           }
           await syncWebUsbPrinterToConnectedDevice();
           throwIfTenantChanged();
-          if (
-            (get().printMethod !== 'escpos' || !printerService.isConnected) &&
-            (!reservedPopup || reservedPopup.closed)
-          ) {
-            throw new Error('Please allow popups to print');
-          }
           const { paperWidth } = get();
           const activeTextSize = resolveActivePrinterTextSize(get(), opts?.capabilities?.textSize);
           const paymentResponse = await api.get<{ payment?: DeliverySlipPayment }>(
@@ -1274,9 +1277,7 @@ export const usePrinterStore = create<PrinterState>()(
             ...(slipPayment ? { payment: slipPayment } : {}),
             ...(tenantTimezone ? { timezone: tenantTimezone } : {}),
           });
-          if (!reservedPopup || reservedPopup.closed)
-            throw new Error('Please allow popups to print');
-          await printerService.printViaBrowser(html, paperWidth, reservedPopup);
+          await printerService.printViaBrowser(html, paperWidth, reservedPopup ?? undefined);
           return failedSlipLanguages.map((language) => ({
             field: 'slip language',
             text: language,

@@ -85,6 +85,7 @@ async function main(): Promise<void> {
     '/api/bills': billRoutes,
     '/api/refunds': refundRoutes,
   });
+  require('./helpers/test-setup').seedOpenPos(db, ownerId);
   const { baseUrl, server } = await startServer(app);
 
   const A = ownerAuth;
@@ -161,7 +162,12 @@ async function main(): Promise<void> {
       );
 
       const paid = await pay(billId, { method: 'cash', amount: null });
-      assertEqual(paid.status, 200, 'cancelled-order-payment: bill payment still accepted');
+      assertEqual(paid.status, 409, 'cancelled-order-payment: payment rejected');
+      const batch = await api(baseUrl, `/api/bills/${billId}/payments`, {
+        method: 'POST', body: { payments: [{ method: 'cash', amount: 100 }] }, headers: A,
+      });
+      assertEqual(batch.status, 409, 'cancelled-order-payment: batch rejected');
+      assertEqual(billRow(db, billId).paid_amount, 0, 'cancelled-order-payment: no funds recorded');
       assertEqual(
         orderRow(db, orderId).status,
         'cancelled',

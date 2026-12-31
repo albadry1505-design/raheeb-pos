@@ -7,6 +7,7 @@
  * broadcasts, and automatic KOT printing occur atomically at kitchen release.
  */
 
+import { isTerminalItemStatus } from '../../shared/order-item-status';
 import {
   getDatabase,
   getSettingValue,
@@ -367,10 +368,11 @@ export async function releaseScheduledOrder(
     const billCounts = db
       .prepare(
         `SELECT COUNT(*) AS total,
-                COUNT(CASE WHEN payment_status = 'refunded' THEN 1 END) AS refunded
+                COUNT(CASE WHEN payment_status = 'refunded' THEN 1 END) AS refunded,
+                COUNT(CASE WHEN payment_status = 'partially_refunded' THEN 1 END) AS partially_refunded
          FROM bills WHERE order_id = ?`,
       )
-      .get(currentOrder.id) as { total: number; refunded: number };
+      .get(currentOrder.id) as { total: number; refunded: number; partially_refunded: number };
     if (billCounts.total > 0 && billCounts.total === billCounts.refunded) {
       if (
         currentOrder.release_status !== 'blocked' ||
@@ -526,10 +528,11 @@ export async function releaseScheduledOrder(
         status: string | null;
       }>;
 
-      const activeItems = itemRows.filter(
-        (item) => item.status !== 'cancelled' && item.status !== 'voided',
-      );
+      const activeItems = itemRows.filter((item) => !isTerminalItemStatus(item.status));
       if (activeItems.length === 0) {
+        if (billCounts.total > 0 && (billCounts.refunded > 0 || billCounts.partially_refunded > 0)) {
+          throw new ReleaseHoldError('refunded');
+        }
         throw new ReleaseHoldError('Order has no active items to release to the kitchen.');
       }
 
@@ -546,7 +549,8 @@ export async function releaseScheduledOrder(
              ingredient_cost_known = ?,
              status = CASE WHEN requires_kitchen = 0 THEN 'served' ELSE 'pending' END,
              updated_at = ?
-         WHERE id = ?`,
+         WHERE id = ?
+           AND status NOT IN ('cancelled', 'voided', 'void_adjustment', 'refunded')`,
       );
 
       for (const item of activeItems) {

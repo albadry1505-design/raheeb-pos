@@ -122,6 +122,7 @@ export interface CartStateForFingerprint {
   externalOrderId?: string | null;
   deliveryMode?: string | null;
   deliveryCustomerName?: string | null;
+  deliveryCustomerPhone?: string | null;
   deliveryCourierName?: string | null;
   deliveryAddress?: string | null;
   deliveryZoneId?: string | null;
@@ -133,48 +134,124 @@ export interface CartStateForFingerprint {
   optedInChargeIds: Set<string>;
 }
 
+const OPTIONAL_EMPTY_STRING_KEYS = new Set([
+  'special_instructions',
+  'online_platform',
+  'external_order_id',
+  'delivery_customer_name',
+  'delivery_customer_phone',
+  'delivery_courier_name',
+  'delivery_address',
+  'delivery_zone_id',
+  'expected_payment_method',
+  'delivery_note',
+]);
+
+function sortJsonValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(sortJsonValue);
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const entry = (value as Record<string, unknown>)[key];
+      if (entry !== undefined) out[key] = sortJsonValue(entry);
+    }
+    return out;
+  }
+  return value;
+}
+
+export function canonicalizeOrderFingerprint(
+  fingerprint: string | undefined,
+  options?: { stripKeys?: readonly string[] },
+): string | null {
+  if (!fingerprint) return null;
+  try {
+    const parsed = JSON.parse(fingerprint) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const strip = new Set(options?.stripKeys ?? []);
+    const normalized: Record<string, unknown> = {};
+    const orderType = parsed.type;
+    for (const [key, raw] of Object.entries(parsed)) {
+      if (strip.has(key) || raw === undefined) continue;
+      if (OPTIONAL_EMPTY_STRING_KEYS.has(key) && typeof raw === 'string' && raw.trim() === '') {
+        continue;
+      }
+      if (key === 'table_id' && (raw === null || raw === '' || orderType !== 'dine_in')) continue;
+      if (key === 'customer_id' && (raw === null || raw === '')) continue;
+      if (key === 'guest_count' && orderType !== 'dine_in') continue;
+      if (key === 'expected_payment_method_id' && raw === null) continue;
+      if (key === 'delivery_mode' && orderType === 'delivery' && (raw === null || raw === '')) {
+        normalized[key] = 'private';
+        continue;
+      }
+      if (key === 'waived_charge_ids' || key === 'opted_in_charge_ids') {
+        normalized[key] = Array.isArray(raw) ? [...new Set(raw.map(String))].sort() : [];
+        continue;
+      }
+      normalized[key] = sortJsonValue(raw);
+    }
+    if (orderType === 'delivery' && !strip.has('delivery_mode') && !normalized.delivery_mode) {
+      normalized.delivery_mode = 'private';
+    }
+    return JSON.stringify(sortJsonValue(normalized));
+  } catch {
+    return null;
+  }
+}
+
 export function buildCartFingerprintFromState(
   cartState: CartStateForFingerprint,
   orderItems: OrderItemPayload[] = cartState.items.map(cartItemToOrderItem),
 ): string {
-  return JSON.stringify({
-    table_id: cartState.tableId,
-    customer_id: cartState.customerId,
+  const payload = {
+    table_id: cartState.orderType === 'dine_in' ? cartState.tableId || undefined : undefined,
+    customer_id: cartState.customerId || undefined,
     type: cartState.orderType,
-    guest_count: cartState.guestCount,
-    special_instructions: cartState.orderNotes,
+    guest_count: cartState.orderType === 'dine_in' ? cartState.guestCount : undefined,
+    special_instructions: cartState.orderNotes?.trim() ? cartState.orderNotes : undefined,
     scheduled_for:
       cartState.orderType === 'takeaway' || cartState.orderType === 'delivery'
         ? cartState.scheduledFor?.trim() || undefined
         : undefined,
-    online_platform: cartState.orderType === 'online' ? cartState.onlinePlatform : undefined,
-    external_order_id: cartState.orderType === 'online' ? cartState.externalOrderId : undefined,
+    online_platform:
+      cartState.orderType === 'online' ? cartState.onlinePlatform?.trim() || undefined : undefined,
+    external_order_id:
+      cartState.orderType === 'online' ? cartState.externalOrderId?.trim() || undefined : undefined,
     delivery_mode:
       cartState.orderType === 'delivery' ? cartState.deliveryMode || 'private' : undefined,
     delivery_customer_name:
       cartState.orderType === 'delivery'
         ? cartState.deliveryCustomerName?.trim() || undefined
         : undefined,
+    delivery_customer_phone:
+      cartState.orderType === 'delivery'
+        ? cartState.deliveryCustomerPhone?.trim() || undefined
+        : undefined,
     delivery_courier_name:
-      cartState.orderType === 'delivery' && cartState.deliveryMode === 'external'
+      cartState.orderType === 'delivery'
         ? cartState.deliveryCourierName?.trim() || undefined
         : undefined,
     delivery_address:
-      cartState.orderType === 'delivery' ? cartState.deliveryAddress || undefined : undefined,
+      cartState.orderType === 'delivery'
+        ? cartState.deliveryAddress?.trim() || undefined
+        : undefined,
     delivery_zone_id:
       cartState.orderType === 'delivery' ? cartState.deliveryZoneId || undefined : undefined,
     expected_payment_method:
-      cartState.orderType === 'delivery' ? cartState.expectedPaymentMethod || undefined : undefined,
+      cartState.orderType === 'delivery'
+        ? cartState.expectedPaymentMethod?.trim() || undefined
+        : undefined,
     expected_payment_method_id:
       cartState.orderType === 'delivery'
         ? (cartState.expectedPaymentMethodId ?? undefined)
         : undefined,
     delivery_note:
-      cartState.orderType === 'delivery' ? cartState.deliveryNote || undefined : undefined,
+      cartState.orderType === 'delivery' ? cartState.deliveryNote?.trim() || undefined : undefined,
     items: orderItems,
-    waived_charge_ids: Array.from(cartState.waivedChargeIds),
-    opted_in_charge_ids: Array.from(cartState.optedInChargeIds),
-  });
+    waived_charge_ids: [...new Set(Array.from(cartState.waivedChargeIds, String))].sort(),
+    opted_in_charge_ids: [...new Set(Array.from(cartState.optedInChargeIds, String))].sort(),
+  };
+  return canonicalizeOrderFingerprint(JSON.stringify(payload)) ?? JSON.stringify(payload);
 }
 
 export function parseStoredAttemptScheduledFor(
@@ -228,11 +305,94 @@ export function doesAttemptMatchStore(
   return true;
 }
 
+export function stripPayOnDeliveryFromFingerprint(fingerprint: string): string {
+  try {
+    const parsed = JSON.parse(fingerprint) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return fingerprint;
+    const { pay_on_delivery: _ignored, ...rest } = parsed;
+    return JSON.stringify(rest);
+  } catch {
+    return fingerprint;
+  }
+}
+
+export function parseStoredAttemptPayOnDelivery(fingerprint: string | undefined): boolean {
+  if (!fingerprint) return false;
+  try {
+    const parsed = JSON.parse(fingerprint) as { pay_on_delivery?: unknown };
+    return parsed?.pay_on_delivery === true;
+  } catch {
+    return false;
+  }
+}
+
+export function fingerprintsMatchUnscheduled(
+  storedFingerprint: string | undefined,
+  currentFingerprint: string,
+): boolean {
+  if (!storedFingerprint) return false;
+  const normalizedStored = canonicalizeOrderFingerprint(storedFingerprint, {
+    stripKeys: ['scheduled_for', 'pay_on_delivery', 'dispatch_policy'],
+  });
+  const normalizedCurrent = canonicalizeOrderFingerprint(currentFingerprint, {
+    stripKeys: ['scheduled_for', 'pay_on_delivery', 'dispatch_policy'],
+  });
+  if (normalizedStored && normalizedCurrent) {
+    return normalizedStored === normalizedCurrent;
+  }
+  return (
+    stripScheduledForFromFingerprint(stripPayOnDeliveryFromFingerprint(storedFingerprint)) ===
+    stripScheduledForFromFingerprint(stripPayOnDeliveryFromFingerprint(currentFingerprint))
+  );
+}
+
+export function fingerprintsMatchCartAttempt(
+  storedFingerprint: string | undefined,
+  currentCartFingerprint: string,
+): boolean {
+  if (!storedFingerprint) return false;
+  const stripKeys = ['pay_on_delivery', 'dispatch_policy'] as const;
+  const normalizedStored = canonicalizeOrderFingerprint(storedFingerprint, { stripKeys });
+  const normalizedCurrent = canonicalizeOrderFingerprint(currentCartFingerprint, { stripKeys });
+  if (normalizedStored && normalizedCurrent) {
+    if (normalizedStored === normalizedCurrent) return true;
+    if (
+      parseStoredAttemptScheduledFor(storedFingerprint) &&
+      !parseStoredAttemptScheduledFor(currentCartFingerprint)
+    ) {
+      const unscheduledStrip = ['scheduled_for', 'pay_on_delivery', 'dispatch_policy'] as const;
+      return (
+        canonicalizeOrderFingerprint(storedFingerprint, { stripKeys: unscheduledStrip }) ===
+        canonicalizeOrderFingerprint(currentCartFingerprint, { stripKeys: unscheduledStrip })
+      );
+    }
+    return false;
+  }
+  const strippedStored = stripPayOnDeliveryFromFingerprint(storedFingerprint);
+  const strippedCurrent = stripPayOnDeliveryFromFingerprint(currentCartFingerprint);
+  return fingerprintsMatchAcrossScheduleToggle(strippedStored, strippedCurrent);
+}
+
 export function fingerprintsMatchAcrossScheduleToggle(
   storedFingerprint: string | undefined,
   currentFingerprint: string,
 ): boolean {
   if (!storedFingerprint) return false;
+  const normalizedStored = canonicalizeOrderFingerprint(storedFingerprint);
+  const normalizedCurrent = canonicalizeOrderFingerprint(currentFingerprint);
+  if (normalizedStored && normalizedCurrent) {
+    if (normalizedStored === normalizedCurrent) return true;
+    if (
+      parseStoredAttemptScheduledFor(storedFingerprint) &&
+      !parseStoredAttemptScheduledFor(currentFingerprint)
+    ) {
+      return (
+        canonicalizeOrderFingerprint(storedFingerprint, { stripKeys: ['scheduled_for'] }) ===
+        canonicalizeOrderFingerprint(currentFingerprint, { stripKeys: ['scheduled_for'] })
+      );
+    }
+    return false;
+  }
   if (storedFingerprint === currentFingerprint) return true;
   if (
     parseStoredAttemptScheduledFor(storedFingerprint) &&
@@ -680,6 +840,8 @@ const PAYMENT_DISPLAY_CODES = [
   'transaction_reference_reused',
   'bill_refunded',
   'bill_already_paid',
+  'order_cancelled',
+  'balance_changed',
   'payment_exceeds_balance',
   'customer_mismatch',
   'customer_unavailable',

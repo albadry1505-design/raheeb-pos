@@ -34,6 +34,11 @@ import {
   parseBillTemplateSelection,
 } from '../services/print-templates';
 import { renderMerchantReceiptViaDocument } from './document-merchant';
+import {
+  buildDeliveryReportBody,
+  buildDeliveryReportDocumentLines,
+} from './document-delivery-report';
+import type { DeliveryReportData } from '../services/delivery-report';
 import { correlationId, type FloErrorCode } from '../errors';
 import { cloudSync } from '../services/cloud-sync';
 import { capturePostHogPrintFailure, capturePostHogPrintRecovered } from '../services/posthog';
@@ -5040,6 +5045,96 @@ export async function printZReport(
     };
   } catch (error: any) {
     console.error('[Printer] Z-report dispatch failed:', error);
+    return { ok: false, detail: error?.message };
+  }
+}
+
+export async function printDeliveryReport(
+  report: DeliveryReportData,
+  signal?: AbortSignal,
+  targetPrinter?: any,
+  settings?: Record<string, string>,
+): Promise<DispatchResult & { bytes?: Buffer; connection_type?: string }> {
+  try {
+    if (signal?.aborted) return { ok: false, detail: 'Print cancelled during shutdown' };
+    const printer = targetPrinter || getPrinterConfig();
+    if (!printer) return { ok: false, detail: 'No printer configured' };
+    const { profile, columns, capabilities } = resolvePrinterContext(printer);
+    const resolvedSettings: Record<string, string> =
+      settings ??
+      Object.fromEntries(
+        (
+          getDatabase().prepare('SELECT key, value FROM settings').all() as {
+            key: string;
+            value: string;
+          }[]
+        ).map((r) => [r.key, r.value]),
+      );
+    const warnings: PrintWarning[] = [];
+    const nativeCapabilities = nativeFallbackCapabilities(capabilities);
+    let data: Buffer;
+    if (rasterCapabilityEnabled(capabilities)) {
+      const documentResult = buildDeliveryReportDocumentLines(report, resolvedSettings, {
+        columns,
+        cutMode: profile.cutMode,
+        capabilities,
+      });
+      const nativeWarnings: PrintWarning[] = [];
+      const nativeBody = buildDeliveryReportBody(
+        report,
+        resolvedSettings,
+        { columns, cutMode: profile.cutMode, capabilities: nativeCapabilities },
+        nativeWarnings,
+      );
+      const rasterized = await rasterizeDocumentLines(
+        documentResult.lines,
+        [],
+        {
+          useUnicode: false,
+          cutMode: profile.cutMode,
+          arabicShaping: capabilities.shaping.arabic,
+          columns,
+          language: documentResult.language,
+          capabilities,
+          requestPrefix: 'delivery-report',
+        },
+        documentResult.rasterGroups,
+      );
+      if (rasterized.rasterSelected && !rasterized.rasterFailed) {
+        data = rasterized.data;
+        warnings.push(...rasterized.warnings);
+      } else {
+        data = nativeBody;
+        warnings.push(...nativeWarnings, ...rasterized.warnings);
+      }
+    } else {
+      data = buildDeliveryReportBody(
+        report,
+        resolvedSettings,
+        { columns, cutMode: profile.cutMode, capabilities },
+        warnings,
+      );
+    }
+    if (hasFinancialPrintWarning(warnings)) {
+      return { ok: false, detail: makeFinancialPrintRefusalMessage(warnings), warnings };
+    }
+    if (printer.connection_type === 'webusb') {
+      return {
+        ok: true,
+        bytes: data,
+        connection_type: 'webusb',
+        ...(warnings.length > 0 ? { warnings } : {}),
+      };
+    }
+    const result = await dispatchPrint(printer, data, signal);
+    return {
+      ...result,
+      bytes: data,
+      connection_type: printer.connection_type,
+      ...(warnings.length > 0 ? { warnings } : {}),
+    };
+  } catch (error: any) {
+    console.error('[Printer] Delivery report dispatch failed:', error);
     return { ok: false, detail: error?.message };
   }
 }

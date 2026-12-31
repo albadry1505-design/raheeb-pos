@@ -282,6 +282,32 @@ async function main() {
       assertEqual(updatedNullPayload.status, 200, 'editing an unlinked product accepts nullable inventory form payload');
       assertEqual(updatedNullPayload.data.product.inventory_deduction_quantity, null, 'editing preserves cleared inventory factor');
 
+      // Unlinking with { inventory_product_id: null } alone must clear stale inventory_deduction_quantity.
+      const unlinkOnlyId = linked.data.product.id;
+      const unlinkedOnlyRes = await api(baseUrl, `/api/products/${unlinkOnlyId}`, {
+        method: 'PUT',
+        headers: owner.authHeader,
+        body: { inventory_product_id: null },
+      });
+      assertEqual(unlinkedOnlyRes.status, 200, 'unlinking without explicit deduction quantity succeeds');
+      assertEqual(unlinkedOnlyRes.data.product.inventory_product_id, null, 'inventory_product_id cleared');
+      assertEqual(
+        unlinkedOnlyRes.data.product.inventory_deduction_quantity,
+        null,
+        'stale inventory_deduction_quantity cleared when unlinking',
+      );
+      const relinkedDefault = await api(baseUrl, `/api/products/${unlinkOnlyId}`, {
+        method: 'PUT',
+        headers: owner.authHeader,
+        body: { inventory_product_id: 'milk-bottle' },
+      });
+      assertEqual(relinkedDefault.status, 200, 'relinking without deduction quantity succeeds');
+      assertEqual(
+        relinkedDefault.data.product.inventory_deduction_quantity,
+        1,
+        'relinking after clear defaults deduction quantity to 1 instead of stale 0.25',
+      );
+
       const exclusive = await api(baseUrl, '/api/products', {
         method: 'POST',
         headers: owner.authHeader,

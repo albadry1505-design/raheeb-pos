@@ -114,15 +114,27 @@ async function main() {
       assertEqual(restoreUpdate.status, 200, 'B: allows restoring a valid printer assignment');
     }
 
-    console.log('\n─── Scenario C: selecting an assigned category moves it to the current station ───');
+    console.log('\n─── Scenario C: selecting an assigned category moves it unless it is the last category ───');
     {
-      const secondBar = await api(baseUrl, '/api/kitchen-stations', {
+      const stealLastOnCreate = await api(baseUrl, '/api/kitchen-stations', {
         method: 'POST', body: { name: 'Second Bar', category_ids: ['cat-bev'], printer_id: 'pr-bar' }, headers: authHeader,
       });
-      assertEqual(secondBar.status, 201, 'C: allows selecting a category assigned to another station');
-      assertEqual(secondBar.data.reassignedFrom[0].station_name, 'Bar', 'C: reports the station the category moved from');
-      const originalAfterMove = db.prepare('SELECT category_ids FROM kitchen_stations WHERE id = ?').get(stationId) as { category_ids: string };
-      assertEqual(originalAfterMove.category_ids, '[]', 'C: removes the moved category from its previous station');
+      assertEqual(stealLastOnCreate.status, 409, 'C: rejects stealing the last category from an active station on create');
+      const originalAfterRejectedCreate = db.prepare('SELECT category_ids FROM kitchen_stations WHERE id = ?').get(stationId) as { category_ids: string };
+      assertEqual(originalAfterRejectedCreate.category_ids, '["cat-bev"]', 'C: rejected steal leaves the previous station unchanged');
+
+      const expandBar = await api(baseUrl, `/api/kitchen-stations/${stationId!}`, {
+        method: 'PUT', body: { category_ids: ['cat-bev', 'cat-food'] }, headers: authHeader,
+      });
+      assertEqual(expandBar.status, 200, 'C: station can hold multiple categories');
+
+      const prep = await api(baseUrl, '/api/kitchen-stations', {
+        method: 'POST', body: { name: 'Prep', category_ids: ['cat-food'], printer_id: 'pr-bar' }, headers: authHeader,
+      });
+      assertEqual(prep.status, 201, 'C: allows claiming one of multiple categories from another station');
+      assertEqual(prep.data.reassignedFrom[0].station_name, 'Bar', 'C: reports the station the category moved from');
+      const barAfterPartialMove = db.prepare('SELECT category_ids FROM kitchen_stations WHERE id = ?').get(stationId) as { category_ids: string };
+      assertEqual(barAfterPartialMove.category_ids, '["cat-bev"]', 'C: removes only the moved category from its previous station');
 
       const malformed = await api(baseUrl, '/api/kitchen-stations', {
         method: 'POST', body: { name: 'Malformed', category_ids: 'cat-food', printer_id: 'pr-bar' }, headers: authHeader,
@@ -148,16 +160,6 @@ async function main() {
       });
       assertEqual(unknownUpdate.status, 400, 'C: rejects an unknown category on update');
 
-      const prep = await api(baseUrl, '/api/kitchen-stations', {
-        method: 'POST', body: { name: 'Prep', category_ids: ['cat-food'], printer_id: 'pr-bar' }, headers: authHeader,
-      });
-      assertEqual(prep.status, 201, 'C: allows an unassigned category on a new station');
-
-      const selfUpdate = await api(baseUrl, `/api/kitchen-stations/${stationId!}`, {
-        method: 'PUT', body: { category_ids: ['cat-bev'] }, headers: authHeader,
-      });
-      assertEqual(selfUpdate.status, 200, 'C: allows moving a category back during update');
-
       for (const [categoryId, label] of [['cat-inactive', 'inactive'], ['cat-deleted', 'deleted']]) {
         const invalidCategoryUpdate = await api(baseUrl, `/api/kitchen-stations/${stationId!}`, {
           method: 'PUT', body: { category_ids: [categoryId] }, headers: authHeader,
@@ -167,15 +169,25 @@ async function main() {
         assertEqual(stationAfterRejectedUpdate.category_ids, '["cat-bev"]', `C: rejected ${label} category update preserves current assignment`);
       }
 
-      const secondBarAfterMove = db.prepare('SELECT category_ids FROM kitchen_stations WHERE id = ?').get(secondBar.data.kitchenStation.id) as { category_ids: string };
-      assertEqual(secondBarAfterMove.category_ids, '[]', 'C: moving a category back clears it from the other station');
+      const stealLastOnUpdate = await api(baseUrl, `/api/kitchen-stations/${prep.data.kitchenStation.id}`, {
+        method: 'PUT', body: { category_ids: ['cat-food', 'cat-bev'] }, headers: authHeader,
+      });
+      assertEqual(stealLastOnUpdate.status, 409, 'C: rejects stealing the last category from an active station on update');
+      const originalAfterRejectedUpdate = db.prepare('SELECT category_ids FROM kitchen_stations WHERE id = ?').get(stationId) as { category_ids: string };
+      assertEqual(originalAfterRejectedUpdate.category_ids, '["cat-bev"]', 'C: rejected update steal preserves the previous station category');
+
+      db.prepare(`INSERT INTO categories (id, name, is_active) VALUES ('cat-bar-keep', 'Bar Keep', 1)`).run();
+      const giveBarSpare = await api(baseUrl, `/api/kitchen-stations/${stationId!}`, {
+        method: 'PUT', body: { category_ids: ['cat-bar-keep', 'cat-bev'] }, headers: authHeader,
+      });
+      assertEqual(giveBarSpare.status, 200, 'C: gives Bar a spare category before moving cat-bev');
 
       const movingUpdate = await api(baseUrl, `/api/kitchen-stations/${prep.data.kitchenStation.id}`, {
         method: 'PUT', body: { category_ids: ['cat-food', 'cat-bev'] }, headers: authHeader,
       });
-      assertEqual(movingUpdate.status, 200, 'C: update can claim another station\'s category');
+      assertEqual(movingUpdate.status, 200, 'C: update can claim another station\'s category when another remains');
       const originalAfterUpdate = db.prepare('SELECT category_ids FROM kitchen_stations WHERE id = ?').get(stationId) as { category_ids: string };
-      assertEqual(originalAfterUpdate.category_ids, '[]', 'C: update removes the claimed category from the previous station');
+      assertEqual(originalAfterUpdate.category_ids, '["cat-bar-keep"]', 'C: update removes the claimed category and leaves the remaining one');
 
       db.prepare('UPDATE categories SET is_active = 0 WHERE id = ?').run('cat-bev');
       db.prepare("UPDATE categories SET deleted_at = datetime('now') WHERE id = ?").run('cat-food');
@@ -299,6 +311,43 @@ async function main() {
       const unchanged = await api(baseUrl, `/api/kitchen-stations/${stationId!}`, { headers: authHeader });
       assertEqual(unchanged.data.kitchenStation.users.length, 1, 'G: rejected assignment attempts leave the existing chef assignment untouched');
       assertEqual(unchanged.data.kitchenStation.users[0].id, 'u-bar-staff-3', 'G: existing assignment from Scenario E is preserved');
+    }
+
+    console.log('\n─── Scenario H: PUT /:id blocks deactivating a station with assigned tables ───');
+    {
+      const ts = new Date().toISOString();
+      db.prepare(
+        `INSERT INTO tables (id, number, capacity, status, kitchen_station_id, is_active, created_at, updated_at)
+         VALUES ('tbl-station-guard', 'T99', 4, 'available', ?, 1, ?, ?)`,
+      ).run(stationId!, ts, ts);
+      const deactivateBool = await api(baseUrl, `/api/kitchen-stations/${stationId!}`, {
+        method: 'PUT',
+        body: { is_active: false },
+        headers: authHeader,
+      });
+      assertEqual(deactivateBool.status, 400, 'H: rejects PUT is_active: false when tables are linked');
+      const deactivateZero = await api(baseUrl, `/api/kitchen-stations/${stationId!}`, {
+        method: 'PUT',
+        body: { is_active: 0 },
+        headers: authHeader,
+      });
+      assertEqual(deactivateZero.status, 400, 'H: rejects PUT is_active: 0 when tables are linked');
+      const stillActive = db
+        .prepare('SELECT is_active FROM kitchen_stations WHERE id = ?')
+        .get(stationId!) as { is_active: number };
+      assertEqual(stillActive.is_active, 1, 'H: rejected deactivation keeps station active');
+
+      db.prepare('UPDATE tables SET kitchen_station_id = NULL WHERE id = ?').run('tbl-station-guard');
+      const deactivateClean = await api(baseUrl, `/api/kitchen-stations/${stationId!}`, {
+        method: 'PUT',
+        body: { is_active: false },
+        headers: authHeader,
+      });
+      assertEqual(deactivateClean.status, 200, 'H: allows PUT is_active: false once tables are unlinked');
+      const nowInactive = db
+        .prepare('SELECT is_active FROM kitchen_stations WHERE id = ?')
+        .get(stationId!) as { is_active: number };
+      assertEqual(nowInactive.is_active, 0, 'H: boolean is_active: false persists as 0');
     }
 
   } finally {

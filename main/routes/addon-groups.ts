@@ -257,11 +257,13 @@ function validateSelectionBounds(
   minSelection: number,
   maxSelection: number,
   activeAddonCount: number,
+  isRequired = false,
 ): Record<string, string[]> | null {
-  if (minSelection > maxSelection) {
+  const effectiveMin = isRequired ? Math.max(1, minSelection || 1) : minSelection || 0;
+  if (effectiveMin > maxSelection) {
     return { min_selection: ['Minimum selection cannot exceed maximum selection'] };
   }
-  if (minSelection > activeAddonCount) {
+  if (effectiveMin > activeAddonCount) {
     return {
       min_selection: [
         `Minimum selection cannot exceed the number of active add-ons (${activeAddonCount})`,
@@ -278,9 +280,13 @@ function wouldBreakMinSelection(
   excludeAddonId: string,
 ): Record<string, string[]> | null {
   const group = db.prepare('SELECT * FROM addon_groups WHERE id = ?').get(groupId) as
-    | { min_selection: number }
+    | { min_selection: number; is_required?: number }
     | undefined;
   if (!group) return null;
+
+  const effectiveMin = group.is_required
+    ? Math.max(1, group.min_selection || 1)
+    : group.min_selection || 0;
 
   const remaining = (
     db
@@ -290,10 +296,10 @@ function wouldBreakMinSelection(
       .get(groupId, excludeAddonId) as { count: number }
   ).count;
 
-  if (remaining < group.min_selection) {
+  if (remaining < effectiveMin) {
     return {
       min_selection: [
-        `Cannot remove this addon — only ${remaining} would remain active, below the group's minimum selection of ${group.min_selection}. Lower the minimum selection first.`,
+        `Cannot remove this addon — only ${remaining} would remain active, below the group's minimum selection of ${effectiveMin}. Lower the minimum selection first.`,
       ],
     };
   }
@@ -414,7 +420,12 @@ router.post(
       const activeAddonCount = normalizedAddons.filter((a: any) => a.is_active).length;
       const validationResponse = validationErrorResponse(res, errors);
       if (validationResponse) return validationResponse;
-      const boundsError = validateSelectionBounds(min, max, activeAddonCount);
+      const boundsError = validateSelectionBounds(
+        min,
+        max,
+        activeAddonCount,
+        normalizeBoolean(is_required, false),
+      );
       if (boundsError) {
         captureSelectionBoundsRejection();
         return res.status(400).json({ errors: boundsError });
@@ -556,6 +567,7 @@ router.put(
         .all(req.params.id) as any[];
       const existingAddonIds = new Set(existingAddonRows.map((addon) => addon.id));
       const existingAddonById = new Map(existingAddonRows.map((addon) => [addon.id, addon]));
+      const seenAddonIds = new Set<string>();
       const normalizedAddons = Array.isArray(addons)
         ? addons.map((addon: any, index: number) => {
             const addonErrors: FieldErrors = {};
@@ -566,11 +578,14 @@ router.put(
               addonErrors,
               0,
             );
-            if (
-              addon?.id !== undefined &&
-              (typeof addon.id !== 'string' || !existingAddonIds.has(addon.id))
-            ) {
-              addonErrors[`addons.${index}.id`] = ['addon id must belong to this group'];
+            if (addon?.id !== undefined) {
+              if (typeof addon.id !== 'string' || !existingAddonIds.has(addon.id)) {
+                addonErrors[`addons.${index}.id`] = ['addon id must belong to this group'];
+              } else if (seenAddonIds.has(addon.id)) {
+                addonErrors[`addons.${index}.id`] = ['addon id is duplicated in the request'];
+              } else {
+                seenAddonIds.add(addon.id);
+              }
             }
             const inventory = parseAddonInventoryFields(
               addon,
@@ -602,7 +617,16 @@ router.put(
               )
               .get(req.params.id) as { count: number }
           ).count;
-      const boundsError = validateSelectionBounds(effectiveMin, effectiveMax, activeAddonCount);
+      const effectiveRequired =
+        is_required === undefined
+          ? Boolean((group as any).is_required)
+          : normalizeBoolean(is_required, false);
+      const boundsError = validateSelectionBounds(
+        effectiveMin,
+        effectiveMax,
+        activeAddonCount,
+        effectiveRequired,
+      );
       if (boundsError) {
         captureSelectionBoundsRejection();
         return res.status(400).json({ errors: boundsError });
@@ -821,6 +845,7 @@ router.post(
           (group as any).min_selection,
           (group as any).max_selection,
           activeAddonCount,
+          Boolean((group as any).is_required),
         );
         if (boundsError) {
           captureSelectionBoundsRejection();

@@ -10,6 +10,7 @@ import type { OrderCreateDisplayCode } from '../../shared/order-create-display-c
 const ERROR_CODE_TO_DISPLAY_CODE: Readonly<Record<string, OrderCreateDisplayCode>> = {
   MULTI_COUNTER_DISABLED: 'multi_counter_disabled',
   SCHEDULED_ORDERS_DISABLED: 'scheduled_orders_disabled',
+  PAY_ON_DELIVERY_INVALID: 'invalid_pay_on_delivery',
   IDEMPOTENCY_KEY_REUSED: 'idempotency_key_reused',
   PRODUCT_NOT_FOUND: 'item_not_found',
   PRICE_INVALID: 'price_invalid',
@@ -21,6 +22,8 @@ const ERROR_CODE_TO_DISPLAY_CODE: Readonly<Record<string, OrderCreateDisplayCode
   DELIVERY_MODE_INVALID: 'invalid_delivery_mode',
   DELIVERY_CUSTOMER_NAME_REQUIRED: 'delivery_customer_name_required',
   DELIVERY_CUSTOMER_NAME_TOO_LONG: 'delivery_customer_name_too_long',
+  DELIVERY_CUSTOMER_PHONE_REQUIRED: 'delivery_customer_phone_required',
+  DELIVERY_CUSTOMER_PHONE_TOO_LONG: 'delivery_customer_phone_too_long',
   DELIVERY_COURIER_NAME_REQUIRED: 'delivery_courier_name_required',
   DELIVERY_COURIER_NAME_TOO_LONG: 'delivery_courier_name_too_long',
   DELIVERY_ADDRESS_TOO_LONG: 'delivery_address_too_long',

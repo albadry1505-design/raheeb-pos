@@ -476,6 +476,7 @@ async function run() {
       body: {
         type: 'delivery',
         delivery_customer_name: 'أحمد محمد',
+        delivery_customer_phone: '01012345678',
         items: [{ product_id: 'prod-tg-1', quantity: 1 }],
       },
     });
@@ -612,6 +613,33 @@ async function run() {
         .get(order7.id) as { status: string; attempt_count: number } | undefined;
       return row?.status === 'dead';
     });
+
+    // 12b. Recoverable recipient-state 400 ("chat not found") stays retryable ('failed') and delivers on flushNow once resolved
+    mockTg.setFailMode({ status: 400, description: 'Bad Request: chat not found' });
+    const createOrder7b = await api(baseUrl, '/api/orders', {
+      method: 'POST',
+      headers: cashierHeaders,
+      body: { type: 'takeaway', items: [{ product_id: 'prod-tg-1', quantity: 1 }] },
+    });
+    assert.equal(createOrder7b.status, 201);
+    const cancelOrder7b = await api(baseUrl, `/api/orders/${createOrder7b.data.order.id}/status`, {
+      method: 'PATCH',
+      headers: cashierHeaders,
+      body: { status: 'cancelled', reason: 'chat recovery test' },
+    });
+    assert.equal(cancelOrder7b.status, 200);
+    await waitForCondition(() => {
+      const row = db
+        .prepare('SELECT status, attempt_count FROM telegram_notification_outbox WHERE order_id = ?')
+        .get(createOrder7b.data.order.id) as { status: string; attempt_count: number } | undefined;
+      return row?.status === 'failed' && row.attempt_count >= 1;
+    });
+    mockTg.setFailMode(null);
+    await telegramAlerts.flushNow();
+    const rowAfterRecovery = db
+      .prepare('SELECT status FROM telegram_notification_outbox WHERE order_id = ?')
+      .get(createOrder7b.data.order.id) as { status: string } | undefined;
+    assert.equal(rowAfterRecovery, undefined, 'recoverable chat-not-found alert delivers on flushNow');
 
     // Clear 400 error so subsequent alert with special HTML characters + oversized lines delivers cleanly
     mockTg.setFailMode(null);

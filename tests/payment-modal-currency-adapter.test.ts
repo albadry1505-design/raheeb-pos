@@ -262,11 +262,11 @@ async function runCurrencyInputBehaviorTests() {
   assert.equal(kwdAdapter.step, '0.001');
   assert.equal(kwdAdapter.maxDecimals, 3);
   assert.equal(getDiscountInputStep(jpyAdapter.maxDecimals, 'amount'), '1');
-  assert.equal(getDiscountInputStep(kwdAdapter.maxDecimals, 'amount'), '0.01');
+  assert.equal(getDiscountInputStep(kwdAdapter.maxDecimals, 'amount'), '0.001');
   assert.equal(getDiscountInputStep(kwdAdapter.maxDecimals, 'percentage'), '1');
   assert.equal(normalizeFixedDiscountValue(1.5, jpyAdapter.maxDecimals), 2);
-  assert.equal(normalizeFixedDiscountValue(12.345, kwdAdapter.maxDecimals), 12.35);
-  assert.equal(normalizeFixedDiscountValue(0.001, kwdAdapter.maxDecimals), 0);
+  assert.equal(normalizeFixedDiscountValue(12.345, kwdAdapter.maxDecimals), 12.345);
+  assert.equal(normalizeFixedDiscountValue(0.001, kwdAdapter.maxDecimals), 0.001);
   assert.equal(roundCurrencyValue(1.5, jpyAdapter.maxDecimals), 2);
   assert.equal(roundCurrencyValue(1.005, 2), 1.01);
   assert.equal(roundCurrencyValue(12.345, kwdAdapter.maxDecimals), 12.345);

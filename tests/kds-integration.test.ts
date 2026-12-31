@@ -243,6 +243,41 @@ async function run() {
       unrestrictedOrders.body.orders.some((order: any) => order.id === unrestrictedOrderId),
       'Standalone unrestricted station receives tableless orders',
     );
+
+    // Non-kitchen items (requires_kitchen = 0) must be excluded from standalone KDS orders, routing, and counts
+    db.prepare(`INSERT INTO order_items (order_id, product_id, product_name, unit_price, quantity, subtotal, tax_amount, total, status, requires_kitchen, created_at, updated_at)
+      VALUES (?, 'kds-product', 'Bottled Water', 5, 1, 5, 0, 5, 'pending', 0, ?, ?)`).run(
+      orderId,
+      now(),
+      now(),
+    );
+    db.prepare(`INSERT INTO orders (order_number, type, status, subtotal, total, created_at, updated_at)
+      VALUES ('KDS-NO-KITCHEN-ONLY', 'takeaway', 'pending', 5, 5, ?, ?)`).run(now(), now());
+    const noKitchenOrderId = (
+      db.prepare("SELECT id FROM orders WHERE order_number = 'KDS-NO-KITCHEN-ONLY'").get() as any
+    ).id;
+    db.prepare(`INSERT INTO order_items (order_id, product_id, product_name, unit_price, quantity, subtotal, tax_amount, total, status, requires_kitchen, created_at, updated_at)
+      VALUES (?, 'kds-product', 'Packaged Cookie', 5, 1, 5, 0, 5, 'pending', 0, ?, ?)`).run(
+      noKitchenOrderId,
+      now(),
+      now(),
+    );
+    const filteredKdsOrders = await request(`http://127.0.0.1:${port}`)
+      .get('/api/kds/orders')
+      .set('Authorization', `Bearer ${token}`);
+    assert(
+      !filteredKdsOrders.body.orders.some((order: any) => order.id === noKitchenOrderId),
+      'Standalone KDS omits orders whose items all have requires_kitchen = 0',
+    );
+    const mixedKdsOrder = filteredKdsOrders.body.orders.find((order: any) => order.id === orderId);
+    assert(
+      Boolean(mixedKdsOrder) && mixedKdsOrder.items.every((item: any) => item.product_name !== 'Bottled Water'),
+      'Standalone KDS omits requires_kitchen = 0 items from mixed orders',
+    );
+    assert(
+      filteredKdsOrders.body.counts?.pending === 1,
+      'Standalone KDS pending count excludes requires_kitchen = 0 items',
+    );
     const categoriesRes = await request(`http://127.0.0.1:${port}`)
       .get('/api/categories')
       .set('Authorization', `Bearer ${token}`);

@@ -47,7 +47,7 @@ async function main() {
   installAndActivateTestTaxPack(db, testTaxPack);
 
   // Seed: owner user, category, 2 products
-  const { authHeader } = seedOwnerUser(db);
+  const { authHeader, userId } = seedOwnerUser(db);
   seedCategory(db, 'cat-happy', 'Test Menu');
   seedProduct(db, 'prod-a', 'cat-happy', 'Cappuccino', 500, {
     tax_category_id: 'standard',
@@ -63,6 +63,7 @@ async function main() {
     '/api/orders': orderRoutes,
     '/api/bills': billRoutes,
   });
+  require('./helpers/test-setup').seedOpenPos(db, userId);
   const { baseUrl, server } = await startServer(app);
 
   try {

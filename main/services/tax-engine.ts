@@ -148,7 +148,10 @@ export function resolvePayableIncrement(pack: CountryPack, currency?: string): s
   const configuredDecimals = configuredIncrement.decimalPlaces() ?? 0;
   if (
     currency !== undefined &&
-    pack.currency === 'XXX' &&
+    (pack.currency === 'XXX' ||
+      (pack.publisher === 'local' &&
+        Boolean(pack.id?.startsWith('manual-')) &&
+        configuredIncrement.eq('0.01'))) &&
     getCurrencyFractionDigits(currency) !== configuredDecimals
   ) {
     return new TaxDecimal(1).div(getCurrencyMinorUnitFactor(currency)).toString();
@@ -405,7 +408,13 @@ function applyTaxRounding(
         const isLineFixed = component.rule.type === 'fixed' && component.rule.appliesPer === 'line';
         component.rounded = isLineFixed
           ? roundPlaces(component.amount, decimalPlaces, policy.method)
-          : roundPlaces(component.amount.div(quantity), decimalPlaces, policy.method).mul(quantity);
+          : roundPlaces(
+              roundPlaces(component.amount.div(quantity), decimalPlaces, policy.method).mul(
+                quantity,
+              ),
+              decimalPlaces,
+              policy.method,
+            );
         component.remainder = component.amount.minus(component.rounded);
       }
     }

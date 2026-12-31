@@ -175,7 +175,7 @@ export default function TablePickerModal({
                   isSelected
                     ? 'border-brand bg-brand-light'
                     : isHeld
-                      ? 'border-blue-400 bg-blue-50'
+                      ? statusStyles.held.border
                       : style.border
                 } ${isDisabled ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}
               >

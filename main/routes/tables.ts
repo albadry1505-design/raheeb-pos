@@ -75,6 +75,11 @@ function reservationCustomerShape(
   };
 }
 
+function canViewCustomers(req: Request): boolean {
+  const userId = (req as Request & { user?: { userId?: string } }).user?.userId || '';
+  return hasPermission(userId, 'customers.view');
+}
+
 function tableShape(
   db: ReturnType<typeof getDatabase>,
   table: any,
@@ -510,7 +515,12 @@ router.put('/:id', requirePermission('tables.manage'), (req: Request, res: Respo
 
     const updated = db.prepare('SELECT * FROM tables WHERE id = ?').get(req.params.id);
     res.json({
-      table: tableShape(db, updated as any, activeOrderForTable(db, req.params.id as string)),
+      table: tableShape(
+        db,
+        updated as any,
+        activeOrderForTable(db, req.params.id as string),
+        canViewCustomers(req),
+      ),
     });
   } catch (error: any) {
     res.locals.postHogError = error;
@@ -547,7 +557,7 @@ router.post(
         req.params.id,
       );
       const updated = db.prepare('SELECT * FROM tables WHERE id = ?').get(req.params.id);
-      res.json({ table: tableShape(db, updated as any) });
+      res.json({ table: tableShape(db, updated as any, undefined, canViewCustomers(req)) });
     } catch (error: any) {
       res.locals.postHogError = error;
       console.error('[API] Internal error:', error);
@@ -575,7 +585,7 @@ router.post(
         req.params.id,
       );
       const updated = db.prepare('SELECT * FROM tables WHERE id = ?').get(req.params.id);
-      res.json({ table: tableShape(db, updated as any) });
+      res.json({ table: tableShape(db, updated as any, undefined, canViewCustomers(req)) });
     } catch (error: any) {
       res.locals.postHogError = error;
       console.error('[API] Internal error:', error);
@@ -695,8 +705,18 @@ router.post(
             items,
             table: { ...updatedTarget, name: updatedTarget.number },
           },
-          sourceTable: tableShape(db, updatedSource, activeOrderForTable(db, sourceTableId)),
-          targetTable: tableShape(db, updatedTarget, activeOrderForTable(db, target_table_id)),
+          sourceTable: tableShape(
+            db,
+            updatedSource,
+            activeOrderForTable(db, sourceTableId),
+            canViewCustomers(req),
+          ),
+          targetTable: tableShape(
+            db,
+            updatedTarget,
+            activeOrderForTable(db, target_table_id),
+            canViewCustomers(req),
+          ),
         };
       });
 
@@ -797,7 +817,19 @@ router.patch('/:id/status', requirePermission('tables.manage'), (req: Request, r
       reservation_customer_id?: string | null;
       [key: string]: unknown;
     };
-    res.json({ table: { ...updated, ...reservationCustomerShape(db, updated) } });
+    const includeReservationCustomer = canViewCustomers(req);
+    res.json({
+      table: {
+        ...updated,
+        ...(includeReservationCustomer
+          ? reservationCustomerShape(db, updated)
+          : {
+              reservation_customer_id: null,
+              reservation_customer_name: null,
+              reservation_customer_phone: null,
+            }),
+      },
+    });
   } catch (error: any) {
     res.locals.postHogError = error;
     console.error('[API] Internal error:', error);

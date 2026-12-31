@@ -1,5 +1,5 @@
 import type { Bill, Order } from '@/lib/types';
-import { isTerminalItemStatus } from '../../../../shared/order-item-status';
+import { isExcludedFromBillReceipt, isTerminalItemStatus } from '../../../../shared/order-item-status';
 
 export interface DisplayTaxComponent {
   title: string;
@@ -244,9 +244,45 @@ export function resolveTaxComponents(document: TaxDocument): DisplayTaxComponent
   }
 
   const items = document.order?.items ?? document.items;
-  const activeItems = items?.filter(
+  const nonTerminalItems = items?.filter(
     (item) => !isTerminalItemStatus(item.status),
   );
+  const receiptItems = items?.filter(
+    (item) => !isExcludedFromBillReceipt(item.status),
+  );
+  const sumItemTax = (list: Array<TaxSource & { status?: string | null }>): number => {
+    let total = 0;
+    for (const item of list) {
+      const snap = snapshotComponents(item.tax_snapshot);
+      const entries = snap.present ? snap.components : legacyComponents(item.tax_breakdown);
+      for (const component of entries) total += component.amount;
+    }
+    return total;
+  };
+  const docChargeSnapshot = snapshotComponents(document.tax_snapshot, true);
+  const docChargeTotal = docChargeSnapshot.present
+    ? docChargeSnapshot.components.reduce((sum, component) => sum + component.amount, 0)
+    : 0;
+  const docTarget = finiteNumber(document.tax_amount);
+  const itemTargetForRefundCheck = docTarget !== null ? docTarget - docChargeTotal : null;
+  let activeItems = nonTerminalItems;
+  if (
+    nonTerminalItems &&
+    receiptItems &&
+    receiptItems.length > nonTerminalItems.length &&
+    itemTargetForRefundCheck !== null &&
+    itemTargetForRefundCheck > 0
+  ) {
+    const nonTerminalSum = sumItemTax(nonTerminalItems);
+    const receiptSum = sumItemTax(receiptItems);
+    if (
+      nonTerminalSum < itemTargetForRefundCheck &&
+      Math.abs(itemTargetForRefundCheck - receiptSum) <
+        Math.abs(itemTargetForRefundCheck - nonTerminalSum)
+    ) {
+      activeItems = receiptItems;
+    }
+  }
   const components: DisplayTaxComponent[] = [];
   let usedSnapshot = false;
   let chargeReconciledSeparately = false;
@@ -269,33 +305,46 @@ export function resolveTaxComponents(document: TaxDocument): DisplayTaxComponent
         ...(snapshot.present ? snapshot.components : legacyComponents(document.tax_breakdown)),
       );
     } else {
-      const chargeSnapshot = snapshotComponents(document.tax_snapshot, true);
+      const needsResidualAgainstTarget = (representedTotal: number, targetValue: number | null) =>
+        targetValue === null ||
+        (targetValue !== 0 &&
+          (targetValue < 0 ? representedTotal > targetValue : representedTotal < targetValue));
+      const chargeSnapshot = docChargeSnapshot;
       if (chargeSnapshot.present) {
-        const target = finiteNumber(document.tax_amount);
+        const target = docTarget;
         const chargeTotal = chargeSnapshot.components.reduce(
           (sum, component) => sum + component.amount,
           0,
         );
         const itemTotal = components.reduce((sum, component) => sum + component.amount, 0);
-        if (target !== null && itemTotal !== 0) {
-          const ratio = (target - chargeTotal) / itemTotal;
+        const docResiduals = needsResidualAgainstTarget(itemTotal + chargeTotal, target)
+          ? documentLegacyComponents(document, [
+              ...itemSnapshotComponents,
+              ...chargeSnapshot.components,
+            ])
+          : [];
+        const residualTotal = docResiduals.reduce((sum, component) => sum + component.amount, 0);
+        const itemTarget = target !== null ? target - chargeTotal - residualTotal : null;
+        if (itemTarget !== null && itemTotal !== 0) {
+          const ratio = itemTarget / itemTotal;
           for (const component of components) {
             component.amount = Math.round(component.amount * ratio * 1_000_000) / 1_000_000;
           }
           const allocated = components.reduce((sum, component) => sum + component.amount, 0);
           components[components.length - 1].amount = Math.round(
-            (components[components.length - 1].amount + target - chargeTotal - allocated) * 1_000_000,
+            (components[components.length - 1].amount + itemTarget - allocated) * 1_000_000,
           ) / 1_000_000;
         }
         components.push(...chargeSnapshot.components);
-        components.push(...documentLegacyComponents(document, [
-          ...itemSnapshotComponents,
-          ...chargeSnapshot.components,
-        ]));
+        components.push(...docResiduals);
         chargeReconciledSeparately = true;
       } else if (usedSnapshot) {
-        const legacyItems = legacyItemComponents(document.order?.items ?? document.items);
-        if ((document.tax_amount !== undefined && document.tax_amount !== null) || legacyItems.length > 0) {
+        const legacyItems = legacyItemComponents(activeItems);
+        const representedTotal = components.reduce((sum, component) => sum + component.amount, 0);
+        if (
+          needsResidualAgainstTarget(representedTotal, docTarget) &&
+          ((document.tax_amount !== undefined && document.tax_amount !== null) || legacyItems.length > 0)
+        ) {
           components.push(...documentLegacyComponents(document, itemSnapshotComponents));
         }
       } else {

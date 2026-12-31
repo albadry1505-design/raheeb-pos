@@ -1192,3 +1192,74 @@ test('3-decimal (KWD, BHD, OMR, JOD, TND) and 0-decimal (JPY, KRW, VND, COP) cur
   assert.equal(jpCalc.taxAmount, '180');
   assert.equal(jpCalc.payableTotal, '2180');
 });
+
+test('legacy persisted manual packs fall back to currency minor unit when increment is 0.01', () => {
+  const legacyManualPack: CountryPack = {
+    ...packWith([], {}, { increment: '0.01', method: 'half_up' }),
+    id: 'manual-legacy-kw',
+    publisher: 'local',
+    currency: 'KWD',
+  };
+  assert.equal(
+    resolvePayableIncrement(legacyManualPack, 'KWD'),
+    '0.001',
+    'legacy manual pack with 0.01 increment resolves to 0.001 for KWD',
+  );
+  assert.equal(
+    resolvePayableIncrement(legacyManualPack, 'JPY'),
+    '1',
+    'legacy manual pack with 0.01 increment resolves to 1 for JPY',
+  );
+  assert.equal(
+    resolvePayableIncrement(legacyManualPack, 'USD'),
+    '0.01',
+    'legacy manual pack keeps 0.01 for 2-decimal currencies',
+  );
+
+  const coarseManualPack: CountryPack = {
+    ...legacyManualPack,
+    payableRounding: { increment: '1', method: 'half_up' },
+  };
+  assert.equal(
+    resolvePayableIncrement(coarseManualPack, 'KWD'),
+    '1',
+    'deliberate coarse rounding increment (1) on manual pack is preserved for KWD',
+  );
+  const nickelManualPack: CountryPack = {
+    ...legacyManualPack,
+    payableRounding: { increment: '0.05', method: 'half_up' },
+  };
+  assert.equal(
+    resolvePayableIncrement(nickelManualPack, 'KWD'),
+    '0.05',
+    'deliberate 0.05 rounding increment on manual pack is preserved for KWD',
+  );
+});
+
+test('unit scope with fractional quantity keeps component sum equal to line taxAmount', () => {
+  const unitDualPack = packWith(
+    [
+      { id: 'tax-a', label: 'Tax A', type: 'percent', categoryIds: ['standard'], rate: '5' },
+      { id: 'tax-b', label: 'Tax B', type: 'percent', categoryIds: ['standard'], rate: '5' },
+    ],
+    { scope: 'unit', method: 'half_up', decimalPlaces: 2 },
+  );
+  const dual = calculate(unitDualPack, [
+    line({ quantity: '1.5', unitPrice: '1.00', productCategoryId: 'standard' }),
+  ]);
+  const dualComponentSum = dual.lines[0].components
+    .reduce((sum, c) => sum.plus(c.amount), new Decimal(0))
+    .toFixed(2);
+  assert.equal(dualComponentSum, dual.lines[0].taxAmount);
+  assert.equal(dual.lines[0].taxAmount, '0.16');
+
+  const unitSinglePack = packWith(
+    [{ id: 'vat', label: 'VAT', type: 'percent', categoryIds: ['standard'], rate: '10' }],
+    { scope: 'unit', method: 'half_up', decimalPlaces: 2 },
+  );
+  const single = calculate(unitSinglePack, [
+    line({ quantity: '1.5', unitPrice: '0.70', productCategoryId: 'standard' }),
+  ]);
+  assert.equal(single.lines[0].components[0].amount, '0.11');
+  assert.equal(single.lines[0].taxAmount, '0.11');
+});

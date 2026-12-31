@@ -119,6 +119,7 @@ async function run(): Promise<void> {
     '/api/orders': orderRoutes,
     '/api/bills': billRoutes,
   });
+  require('./helpers/test-setup').seedOpenPos(db, ownerId);
   const { baseUrl, server } = await startServer(app);
 
   try {
@@ -781,8 +782,7 @@ async function run(): Promise<void> {
         cancelExecutedDuringPinCheck,
         'Order cancellation hook executed during waiter PIN check',
       );
-      checkEqual(waiterPayRes.status, 200, 'Waiter payment transaction completes with 200');
-      checkEqual(waiterPayRes.data?.bill?.payment_status, 'paid', 'Bill status is paid');
+      checkEqual(waiterPayRes.status, 409, 'Cancellation during PIN check blocks payment');
 
       // The critical consistency invariant:
       // Order must REMAIN 'cancelled' and must NOT be resurrected to 'completed'!
@@ -796,8 +796,8 @@ async function run(): Promise<void> {
       const finalBill = db
         .prepare('SELECT payment_status, balance FROM bills WHERE id = ?')
         .get(billId) as any;
-      checkEqual(finalBill?.payment_status, 'paid', 'Bill is paid');
-      checkEqual(Number(finalBill?.balance), 0, 'Bill balance is 0');
+      checkEqual(finalBill?.payment_status, 'unpaid', 'Bill remains unpaid');
+      checkEqual(Number(finalBill?.balance), 500, 'Bill balance is preserved');
     }
 
     // In-flight owner reject (invalid PIN) vs waiter payment (valid PIN)

@@ -125,12 +125,18 @@ export function OrdersMasterList({
               </div>
               {order.type === 'delivery' &&
                 (order.delivery_customer_name ||
+                  order.delivery_customer_phone ||
                   order.delivery_courier_name ||
                   order.delivery_zone_name) && (
                   <div className="flex items-center gap-2 text-[11px] text-muted-foreground min-w-0">
                     {order.delivery_customer_name && (
                       <span className="truncate font-medium text-foreground/90">
                         {order.delivery_customer_name}
+                      </span>
+                    )}
+                    {order.delivery_customer_phone && (
+                      <span className="shrink-0 text-foreground/75">
+                        <Ltr>{order.delivery_customer_phone}</Ltr>
                       </span>
                     )}
                     {order.delivery_zone_name && (

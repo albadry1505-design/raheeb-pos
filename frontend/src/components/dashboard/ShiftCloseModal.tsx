@@ -52,6 +52,11 @@ export function ShiftCloseModal({ model }: { model: CashSessionModel }) {
     closePreview?.unpaid_in_shift.count ?? closePreview?.unpaid_in_shift.bill_count ?? 0;
   const unpaidInShiftSample = closePreview?.unpaid_in_shift.sample ?? [];
   const unpaidPendingCents = closePreview?.unpaid_in_shift.pending_cents ?? 0;
+  const unpaidCarryoverCount =
+    closePreview?.unpaid_carryover?.count ?? closePreview?.unpaid_carryover?.bill_count ?? 0;
+  const unpaidCarryoverCents = closePreview?.unpaid_carryover?.pending_cents ?? 0;
+  const unpaidCarryoverSample = closePreview?.unpaid_carryover?.sample ?? [];
+  const unpaidTotalPendingCents = unpaidPendingCents + unpaidCarryoverCents;
   // Tracks the first successful print so retries carry the REPRINT banner
   // (same pattern as day close: the backend derives the marker solely from
   // the client flag, and the closure row is never mutated server-side).
@@ -121,7 +126,7 @@ export function ShiftCloseModal({ model }: { model: CashSessionModel }) {
                   </select>
                 </div>
               )}
-              {unpaidInShiftCount > 0 && (
+              {(unpaidInShiftCount > 0 || unpaidCarryoverCount > 0) && (
                 <div
                   role="status"
                   data-testid="shift-close-unpaid-warning"
@@ -131,30 +136,73 @@ export function ShiftCloseModal({ model }: { model: CashSessionModel }) {
                     <AlertTriangle size={16} className="shrink-0 mt-0.5 text-amber-700" />
                     <div className="space-y-1">
                       <p className="font-medium">
-                        {tPos('shiftCloseUnpaidWarningTitle', { count: unpaidInShiftCount })}
+                        {tPos('shiftCloseUnpaidWarningTitle', {
+                          count: unpaidInShiftCount + unpaidCarryoverCount,
+                        })}
                       </p>
                       <p className="text-xs text-amber-800">
                         {tPos('shiftCloseUnpaidWarningHint')}{' '}
                         <span className="font-semibold">
-                          <Ltr>{fmt(unpaidPendingCents / minorFactor)}</Ltr>
+                          <Ltr>{fmt(unpaidTotalPendingCents / minorFactor)}</Ltr>
                         </span>
+                      </p>
+                      <div className="flex flex-wrap gap-x-3 gap-y-1 text-xs text-amber-900">
+                        <span>
+                          {tPos('unpaidInPeriodLabel')}:{' '}
+                          <span className="font-semibold">
+                            <Ltr>{fmt(unpaidPendingCents / minorFactor)}</Ltr>
+                          </span>{' '}
+                          ({unpaidInShiftCount})
+                        </span>
+                        {unpaidCarryoverCount > 0 && (
+                          <span>
+                            {tPos('unpaidCarryoverLabel')}:{' '}
+                            <span className="font-semibold">
+                              <Ltr>{fmt(unpaidCarryoverCents / minorFactor)}</Ltr>
+                            </span>{' '}
+                            ({unpaidCarryoverCount})
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-amber-800">
+                        {tPos('unpaidSettlementShiftNote')}
                       </p>
                     </div>
                   </div>
-                  {unpaidInShiftSample.length > 0 && (
+                  {(unpaidInShiftSample.length > 0 || unpaidCarryoverSample.length > 0) && (
                     <ul className="space-y-1 border-t border-amber-200 pt-2 text-xs text-amber-900">
                       {unpaidInShiftSample.map((item) => (
-                        <li key={item.bill_id} className="flex items-center justify-between">
+                        <li
+                          key={item.bill_id !== null ? `bill-${item.bill_id}` : `order-${item.order_id}`}
+                          className="flex items-center justify-between"
+                        >
                           <span>#{item.order_number || item.bill_number}</span>
                           <span className="font-medium">
                             <Ltr>{fmt(item.balance_cents / minorFactor)}</Ltr>
                           </span>
                         </li>
                       ))}
-                      {unpaidInShiftCount > unpaidInShiftSample.length && (
+                      {unpaidCarryoverSample.map((item) => (
+                        <li
+                          key={`carryover-${item.bill_id !== null ? `bill-${item.bill_id}` : `order-${item.order_id}`}`}
+                          className="flex items-center justify-between text-amber-800"
+                        >
+                          <span>
+                            #{item.order_number || item.bill_number} · {tPos('unpaidCarryoverTag')}
+                          </span>
+                          <span className="font-medium">
+                            <Ltr>{fmt(item.balance_cents / minorFactor)}</Ltr>
+                          </span>
+                        </li>
+                      ))}
+                      {unpaidInShiftCount + unpaidCarryoverCount >
+                        unpaidInShiftSample.length + unpaidCarryoverSample.length && (
                         <li className="text-amber-800">
                           {tPos('shiftCloseUnpaidMoreCount', {
-                            count: unpaidInShiftCount - unpaidInShiftSample.length,
+                            count:
+                              unpaidInShiftCount +
+                              unpaidCarryoverCount -
+                              (unpaidInShiftSample.length + unpaidCarryoverSample.length),
                           })}
                         </li>
                       )}

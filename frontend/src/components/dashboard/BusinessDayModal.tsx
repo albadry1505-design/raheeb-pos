@@ -21,6 +21,7 @@ import {
 import { Button } from '@/components/ui/button';
 import { Ltr } from '@/components/layout/Ltr';
 import { DayShiftsBreakdown } from '@/components/dashboard/DayShiftsBreakdown';
+import { DeliveryReportPrintButtons } from '@/components/dashboard/DeliveryReportPrintButtons';
 import {
   CashCloseTicketPreview,
   type CashCloseTicketPreviewProps,
@@ -269,21 +270,51 @@ export function BusinessDayModal({
                 </div>
               )}
 
-              {currentDay.unpaidOrders && currentDay.unpaidOrders.count > 0 && (
-                <div className="flex items-start gap-2 rounded-lg border border-amber-200 dark:border-amber-800/60 bg-amber-50/70 dark:bg-amber-950/30 p-3 text-xs text-amber-900 dark:text-amber-200">
-                  <AlertTriangle size={15} className="shrink-0 mt-0.5 text-amber-600" />
-                  <div>
-                    <p className="font-medium">
-                      {t('dayCloseUnpaidWarningTitle', { count: currentDay.unpaidOrders.count })}
-                    </p>
-                    <p className="text-amber-800 dark:text-amber-300 mt-0.5">
-                      {t('dayCloseUnpaidWarningHint', {
-                        amount: fmt(currentDay.unpaidOrders.pending_cents / minorFactor),
-                      })}
-                    </p>
+              {((currentDay.unpaidOrders?.count ?? 0) > 0 ||
+                (currentDay.unpaidCarryover?.count ?? 0) > 0) && (() => {
+                const inPeriodCount = currentDay.unpaidOrders?.count ?? 0;
+                const inPeriodCents = currentDay.unpaidOrders?.pending_cents ?? 0;
+                const carryoverCount = currentDay.unpaidCarryover?.count ?? 0;
+                const carryoverCents = currentDay.unpaidCarryover?.pending_cents ?? 0;
+                const totalCount = inPeriodCount + carryoverCount;
+                const totalCents = inPeriodCents + carryoverCents;
+                return (
+                  <div className="flex items-start gap-2 rounded-lg border border-amber-200 dark:border-amber-800/60 bg-amber-50/70 dark:bg-amber-950/30 p-3 text-xs text-amber-900 dark:text-amber-200">
+                    <AlertTriangle size={15} className="shrink-0 mt-0.5 text-amber-600" />
+                    <div className="space-y-1">
+                      <p className="font-medium">
+                        {t('dayCloseUnpaidWarningTitle', { count: totalCount })}
+                      </p>
+                      <p className="text-amber-800 dark:text-amber-300">
+                        {t('dayCloseUnpaidWarningHint', {
+                          amount: fmt(totalCents / minorFactor),
+                        })}
+                      </p>
+                      <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[11px]">
+                        <span>
+                          {t('unpaidInPeriodLabel')}:{' '}
+                          <strong className="tabular-nums">
+                            <Ltr>{fmt(inPeriodCents / minorFactor)}</Ltr>
+                          </strong>{' '}
+                          ({inPeriodCount})
+                        </span>
+                        {carryoverCount > 0 && (
+                          <span>
+                            {t('unpaidCarryoverLabel')}:{' '}
+                            <strong className="tabular-nums">
+                              <Ltr>{fmt(carryoverCents / minorFactor)}</Ltr>
+                            </strong>{' '}
+                            ({carryoverCount})
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-amber-800 dark:text-amber-300">
+                        {t('unpaidSettlementDayNote')}
+                      </p>
+                    </div>
                   </div>
-                </div>
-              )}
+                );
+              })()}
 
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
                 <div className="rounded-lg border border-border p-3 bg-muted/40">
@@ -317,6 +348,11 @@ export function BusinessDayModal({
                 compact
                 onCloseOpenShift={onCloseBlockingShift}
                 labels={shiftBreakdownLabels}
+              />
+
+              <DeliveryReportPrintButtons
+                businessDayId={currentDay.id}
+                disabled={submitting || printing}
               />
 
               <div>
@@ -449,6 +485,11 @@ export function BusinessDayModal({
                   labels={shiftBreakdownLabels}
                 />
               )}
+
+              <DeliveryReportPrintButtons
+                businessDayId={activeClosedDay.id}
+                disabled={submitting || printing}
+              />
 
               <CashCloseTicketPreview
                 z={{

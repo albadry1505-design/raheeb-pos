@@ -155,8 +155,8 @@ function run(): void {
   assert('Arabic print-test amount is localized', printLabel('ar', 'printTest.amt') === 'المبلغ');
   assert(
     'Arabic takeaway is distinct from delivery',
-    printLabel('ar', 'pos.orderTypeTakeaway') === 'سفري' &&
-      printLabel('ar', 'pos.orderTypeDelivery') === 'توصيل',
+    printLabel('ar', 'pos.orderTypeTakeaway') === 'تيك اواي' &&
+      printLabel('ar', 'pos.orderTypeDelivery') === 'دليفري',
   );
 
   console.log('\n✅ Test 2: classic receipt honors Arabic default');

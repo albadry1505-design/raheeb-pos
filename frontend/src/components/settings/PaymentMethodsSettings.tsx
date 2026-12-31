@@ -41,8 +41,29 @@ export function PaymentMethodsSettings({
   const [mergeTargets, setMergeTargets] = useState<Record<number, string>>({});
   const [merges, setMerges] = useState<MergeRecord[]>([]);
   const [splitChecksEnabled, setSplitChecksEnabled] = useState(false);
+  const [splitChecksSettingState, setSplitChecksSettingState] = useState<
+    'loading' | 'ready' | 'error'
+  >('loading');
+  const [isSavingSplitChecks, setIsSavingSplitChecks] = useState(false);
+  const splitChecksSaveEpochRef = useRef(0);
+  const splitChecksSaveInFlightRef = useRef(false);
+
   const [requireOpenShift, setRequireOpenShift] = useState(false);
+  const [requireOpenShiftSettingState, setRequireOpenShiftSettingState] = useState<
+    'loading' | 'ready' | 'error'
+  >('loading');
+  const [isSavingRequireOpenShift, setIsSavingRequireOpenShift] = useState(false);
+  const requireOpenShiftSaveEpochRef = useRef(0);
+  const requireOpenShiftSaveInFlightRef = useRef(false);
+
   const [oneShiftPerStaff, setOneShiftPerStaff] = useState(false);
+  const [oneShiftPerStaffSettingState, setOneShiftPerStaffSettingState] = useState<
+    'loading' | 'ready' | 'error'
+  >('loading');
+  const [isSavingOneShiftPerStaff, setIsSavingOneShiftPerStaff] = useState(false);
+  const oneShiftPerStaffSaveEpochRef = useRef(0);
+  const oneShiftPerStaffSaveInFlightRef = useRef(false);
+
   const [cardTransactionIdRequired, setCardTransactionIdRequired] = useState(false);
   const [cardTransactionSettingState, setCardTransactionSettingState] = useState<
     'loading' | 'ready' | 'error'
@@ -51,57 +72,92 @@ export function PaymentMethodsSettings({
   const cardTransactionSaveEpochRef = useRef(0);
   const cardTransactionSaveInFlightRef = useRef(false);
 
-  const loadCardTransactionSetting = async () => {
-    if (cardTransactionSaveInFlightRef.current) return;
-    const epoch = cardTransactionSaveEpochRef.current;
-    setCardTransactionSettingState('loading');
+  const loadBooleanSetting = async (
+    key: string,
+    saveInFlightRef: React.MutableRefObject<boolean>,
+    saveEpochRef: React.MutableRefObject<number>,
+    setValue: (v: boolean) => void,
+    setState: (s: 'loading' | 'ready' | 'error') => void,
+  ) => {
+    if (saveInFlightRef.current) return;
+    const epoch = saveEpochRef.current;
+    setState('loading');
     try {
-      const cardTransactionRes = await api.get('/settings/card_transaction_id_required');
-      if (cardTransactionSaveInFlightRef.current || epoch !== cardTransactionSaveEpochRef.current) {
-        return;
-      }
-      setCardTransactionIdRequired(cardTransactionRes.data?.setting?.value === 'true');
-      setCardTransactionSettingState('ready');
+      const res = await api.get(`/settings/${key}`);
+      if (saveInFlightRef.current || epoch !== saveEpochRef.current) return;
+      setValue(res.data?.setting?.value === 'true');
+      setState('ready');
     } catch {
-      if (cardTransactionSaveInFlightRef.current || epoch !== cardTransactionSaveEpochRef.current) {
-        return;
-      }
-      setCardTransactionSettingState('error');
+      if (saveInFlightRef.current || epoch !== saveEpochRef.current) return;
+      setState('error');
     }
   };
 
-  const load = async () => {
-    const [methodsRes, historyRes, splitRes, requireShiftRes, perStaffShiftRes] = await Promise.all(
-      [
-        api.get('/payment-methods?include_inactive=true'),
-        canManagePaymentMethods
-          ? api.get('/payment-methods/merge-history').catch(() => ({ data: { merges: [] } }))
-          : Promise.resolve({ data: { merges: [] } }),
-        api
-          .get('/settings/split_checks_enabled')
-          .catch(() => ({ data: { setting: { value: 'false' } } })),
-        api
-          .get('/settings/require_open_shift')
-          .catch(() => ({ data: { setting: { value: 'false' } } })),
-        api
-          .get('/settings/one_shift_per_staff')
-          .catch(() => ({ data: { setting: { value: 'false' } } })),
-        loadCardTransactionSetting(),
-      ],
+  const loadSplitChecksSetting = () =>
+    loadBooleanSetting(
+      'split_checks_enabled',
+      splitChecksSaveInFlightRef,
+      splitChecksSaveEpochRef,
+      setSplitChecksEnabled,
+      setSplitChecksSettingState,
     );
+
+  const loadRequireOpenShiftSetting = () =>
+    loadBooleanSetting(
+      'require_open_shift',
+      requireOpenShiftSaveInFlightRef,
+      requireOpenShiftSaveEpochRef,
+      setRequireOpenShift,
+      setRequireOpenShiftSettingState,
+    );
+
+  const loadOneShiftPerStaffSetting = () =>
+    loadBooleanSetting(
+      'one_shift_per_staff',
+      oneShiftPerStaffSaveInFlightRef,
+      oneShiftPerStaffSaveEpochRef,
+      setOneShiftPerStaff,
+      setOneShiftPerStaffSettingState,
+    );
+
+  const loadCardTransactionSetting = () =>
+    loadBooleanSetting(
+      'card_transaction_id_required',
+      cardTransactionSaveInFlightRef,
+      cardTransactionSaveEpochRef,
+      setCardTransactionIdRequired,
+      setCardTransactionSettingState,
+    );
+
+  const load = async () => {
+    const [methodsRes, historyRes] = await Promise.all([
+      api.get('/payment-methods?include_inactive=true'),
+      canManagePaymentMethods
+        ? api.get('/payment-methods/merge-history').catch(() => ({ data: { merges: [] } }))
+        : Promise.resolve({ data: { merges: [] } }),
+      loadSplitChecksSetting(),
+      loadRequireOpenShiftSetting(),
+      loadOneShiftPerStaffSetting(),
+      loadCardTransactionSetting(),
+    ]);
     const rows = methodsRes.data.payment_methods || [];
     setMethods(rows);
     setNames(Object.fromEntries(rows.map((row: CustomPaymentMethod) => [row.id, row.name])));
     setMerges(historyRes.data.merges || []);
-    setSplitChecksEnabled(splitRes.data?.setting?.value === 'true');
-    setRequireOpenShift(requireShiftRes.data?.setting?.value === 'true');
-    setOneShiftPerStaff(perStaffShiftRes.data?.setting?.value === 'true');
   };
 
   useEffect(() => {
     // oxlint-disable-next-line react-hooks/set-state-in-effect
     void load().catch(() => toast.error(t('loadFailed')));
   }, []); // oxlint-disable-line react-hooks/exhaustive-deps
+
+  const looksLikeDeferredMethodName = (value: string) => {
+    const normalized = value.trim().toLowerCase();
+    if (!normalized) return false;
+    return /(قيد الانتظار|معلق|معلّق|آجل|اجل|pending|unpaid|deferred|cod|pay later|on delivery)/i.test(
+      normalized,
+    );
+  };
 
   const add = async () => {
     if (!canManagePaymentMethods) return;
@@ -213,6 +269,15 @@ export function PaymentMethodsSettings({
                   <Trash2 size={14} />
                 </Button>
               </div>
+              {method.is_active && looksLikeDeferredMethodName(names[method.id] ?? method.name) && (
+                <p
+                  role="alert"
+                  data-testid={`payment-method-pending-warning-${method.id}`}
+                  className="rounded-md border border-amber-300/70 bg-amber-50/80 px-2.5 py-1.5 text-xs text-amber-900 dark:border-amber-800/60 dark:bg-amber-950/30 dark:text-amber-200"
+                >
+                  {t('pendingPaymentMethodWarning')}
+                </p>
+              )}
               {Boolean(method.usage_count) && canManagePaymentMethods && (
                 <div className="flex gap-2 items-center">
                   <select
@@ -246,20 +311,31 @@ export function PaymentMethodsSettings({
             </div>
           ))}
           {canManagePaymentMethods && (
-            <div className="flex gap-2">
-              <input
-                value={newName}
-                onChange={(e) => setNewName(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') void add();
-                }}
-                placeholder={t('paymentMethodName')}
-                className="flex-1 px-3 py-2 text-sm border rounded-lg"
-              />
-              <Button onClick={add} disabled={!newName.trim()}>
-                <Plus size={14} className="me-1" />
-                {tCommon('add')}
-              </Button>
+            <div className="space-y-2">
+              <div className="flex gap-2">
+                <input
+                  value={newName}
+                  onChange={(e) => setNewName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') void add();
+                  }}
+                  placeholder={t('paymentMethodName')}
+                  className="flex-1 px-3 py-2 text-sm border rounded-lg"
+                />
+                <Button onClick={add} disabled={!newName.trim()}>
+                  <Plus size={14} className="me-1" />
+                  {tCommon('add')}
+                </Button>
+              </div>
+              {looksLikeDeferredMethodName(newName) && (
+                <p
+                  role="alert"
+                  data-testid="new-payment-method-pending-warning"
+                  className="rounded-md border border-amber-300/70 bg-amber-50/80 px-2.5 py-1.5 text-xs text-amber-900 dark:border-amber-800/60 dark:bg-amber-950/30 dark:text-amber-200"
+                >
+                  {t('pendingPaymentMethodWarning')}
+                </p>
+              )}
             </div>
           )}
         </div>
@@ -273,23 +349,41 @@ export function PaymentMethodsSettings({
           <h2 className="font-semibold text-foreground">{t('splitChecks')}</h2>
           <p className="text-sm text-muted-foreground mt-1">{t('splitChecksHint')}</p>
         </div>
-        <input
-          type="checkbox"
-          className="size-5 disabled:cursor-not-allowed"
-          disabled={!isAdmin}
-          checked={splitChecksEnabled}
-          onChange={async (e) => {
-            if (!isAdmin) return;
-            const value = e.target.checked;
-            setSplitChecksEnabled(value);
-            try {
-              await api.put('/settings/split_checks_enabled', { value: String(value) });
-            } catch {
-              setSplitChecksEnabled(!value);
-              toast.error(t('saveFailed'));
-            }
-          }}
-        />
+        {splitChecksSettingState === 'error' ? (
+          <div className="flex items-center gap-2 shrink-0">
+            <span className="text-xs text-destructive">{t('loadFailed')}</span>
+            <Button variant="outline" size="sm" onClick={() => void loadSplitChecksSetting()}>
+              {t('retry')}
+            </Button>
+          </div>
+        ) : (
+          <input
+            type="checkbox"
+            className="size-5 shrink-0 disabled:cursor-not-allowed"
+            disabled={!isAdmin || splitChecksSettingState !== 'ready' || isSavingSplitChecks}
+            checked={splitChecksEnabled}
+            onChange={async (e) => {
+              if (!isAdmin || isSavingSplitChecks || splitChecksSaveInFlightRef.current) return;
+              const previousValue = splitChecksEnabled;
+              const value = e.target.checked;
+              splitChecksSaveEpochRef.current += 1;
+              splitChecksSaveInFlightRef.current = true;
+              setSplitChecksEnabled(value);
+              setIsSavingSplitChecks(true);
+              try {
+                await api.put('/settings/split_checks_enabled', { value: String(value) });
+                setSplitChecksEnabled(value);
+                setSplitChecksSettingState('ready');
+              } catch {
+                setSplitChecksEnabled(previousValue);
+                toast.error(t('saveFailed'));
+              } finally {
+                splitChecksSaveInFlightRef.current = false;
+                setIsSavingSplitChecks(false);
+              }
+            }}
+          />
+        )}
       </div>
 
       <div
@@ -365,26 +459,47 @@ export function PaymentMethodsSettings({
             {t('requireOpenShiftHint')}
           </p>
         </div>
-        <input
-          id="require-open-shift"
-          type="checkbox"
-          aria-labelledby="require-open-shift-label"
-          aria-describedby="require-open-shift-hint"
-          className="size-5 shrink-0 disabled:cursor-not-allowed"
-          disabled={!isAdmin}
-          checked={requireOpenShift}
-          onChange={async (e) => {
-            if (!isAdmin) return;
-            const value = e.target.checked;
-            setRequireOpenShift(value);
-            try {
-              await api.put('/settings/require_open_shift', { value: String(value) });
-            } catch {
-              setRequireOpenShift(!value);
-              toast.error(t('saveFailed'));
+        {requireOpenShiftSettingState === 'error' ? (
+          <div className="flex items-center gap-2 shrink-0">
+            <span className="text-xs text-destructive">{t('loadFailed')}</span>
+            <Button variant="outline" size="sm" onClick={() => void loadRequireOpenShiftSetting()}>
+              {t('retry')}
+            </Button>
+          </div>
+        ) : (
+          <input
+            id="require-open-shift"
+            type="checkbox"
+            aria-labelledby="require-open-shift-label"
+            aria-describedby="require-open-shift-hint"
+            className="size-5 shrink-0 disabled:cursor-not-allowed"
+            disabled={
+              !isAdmin || requireOpenShiftSettingState !== 'ready' || isSavingRequireOpenShift
             }
-          }}
-        />
+            checked={requireOpenShift}
+            onChange={async (e) => {
+              if (!isAdmin || isSavingRequireOpenShift || requireOpenShiftSaveInFlightRef.current)
+                return;
+              const previousValue = requireOpenShift;
+              const value = e.target.checked;
+              requireOpenShiftSaveEpochRef.current += 1;
+              requireOpenShiftSaveInFlightRef.current = true;
+              setRequireOpenShift(value);
+              setIsSavingRequireOpenShift(true);
+              try {
+                await api.put('/settings/require_open_shift', { value: String(value) });
+                setRequireOpenShift(value);
+                setRequireOpenShiftSettingState('ready');
+              } catch {
+                setRequireOpenShift(previousValue);
+                toast.error(t('saveFailed'));
+              } finally {
+                requireOpenShiftSaveInFlightRef.current = false;
+                setIsSavingRequireOpenShift(false);
+              }
+            }}
+          />
+        )}
       </div>
 
       <div
@@ -402,31 +517,52 @@ export function PaymentMethodsSettings({
             {t('oneShiftPerStaffSharedDrawerWarning')}
           </p>
         </div>
-        <input
-          id="one-shift-per-staff"
-          type="checkbox"
-          aria-labelledby="one-shift-per-staff-label"
-          aria-describedby="one-shift-per-staff-hint"
-          className="size-5 shrink-0 disabled:cursor-not-allowed"
-          disabled={!isAdmin}
-          checked={oneShiftPerStaff}
-          onChange={async (e) => {
-            if (!isAdmin) return;
-            const value = e.target.checked;
-            setOneShiftPerStaff(value);
-            try {
-              await api.put('/settings/one_shift_per_staff', { value: String(value) });
-            } catch (err: unknown) {
-              setOneShiftPerStaff(!value);
-              const status = (err as { response?: { status?: number } })?.response?.status;
-              if (status === 409) {
-                toast.error(t('oneShiftPerStaffDisableBlocked'));
-              } else {
-                toast.error(t('saveFailed'));
-              }
+        {oneShiftPerStaffSettingState === 'error' ? (
+          <div className="flex items-center gap-2 shrink-0">
+            <span className="text-xs text-destructive">{t('loadFailed')}</span>
+            <Button variant="outline" size="sm" onClick={() => void loadOneShiftPerStaffSetting()}>
+              {t('retry')}
+            </Button>
+          </div>
+        ) : (
+          <input
+            id="one-shift-per-staff"
+            type="checkbox"
+            aria-labelledby="one-shift-per-staff-label"
+            aria-describedby="one-shift-per-staff-hint"
+            className="size-5 shrink-0 disabled:cursor-not-allowed"
+            disabled={
+              !isAdmin || oneShiftPerStaffSettingState !== 'ready' || isSavingOneShiftPerStaff
             }
-          }}
-        />
+            checked={oneShiftPerStaff}
+            onChange={async (e) => {
+              if (!isAdmin || isSavingOneShiftPerStaff || oneShiftPerStaffSaveInFlightRef.current)
+                return;
+              const previousValue = oneShiftPerStaff;
+              const value = e.target.checked;
+              oneShiftPerStaffSaveEpochRef.current += 1;
+              oneShiftPerStaffSaveInFlightRef.current = true;
+              setOneShiftPerStaff(value);
+              setIsSavingOneShiftPerStaff(true);
+              try {
+                await api.put('/settings/one_shift_per_staff', { value: String(value) });
+                setOneShiftPerStaff(value);
+                setOneShiftPerStaffSettingState('ready');
+              } catch (err: unknown) {
+                setOneShiftPerStaff(previousValue);
+                const status = (err as { response?: { status?: number } })?.response?.status;
+                if (status === 409) {
+                  toast.error(t('oneShiftPerStaffDisableBlocked'));
+                } else {
+                  toast.error(t('saveFailed'));
+                }
+              } finally {
+                oneShiftPerStaffSaveInFlightRef.current = false;
+                setIsSavingOneShiftPerStaff(false);
+              }
+            }}
+          />
+        )}
       </div>
 
       {merges.length > 0 && (

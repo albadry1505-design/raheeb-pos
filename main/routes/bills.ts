@@ -1005,12 +1005,43 @@ interface TaxSnapshotAllocationResult {
   exclusiveTaxMinors: number[] | null;
 }
 
+function snapshotItemId(sourceSnapshot: any): number | null {
+  if (typeof sourceSnapshot?.chargeKind === 'string' && sourceSnapshot.chargeKind.length > 0) {
+    return null;
+  }
+  const lines = sourceSnapshot?.lines;
+  if (!Array.isArray(lines) || lines.length === 0) return null;
+  for (const line of lines) {
+    if (typeof line?.chargeKind === 'string' && line.chargeKind.length > 0) return null;
+    if (typeof line?.lineId === 'string' && line.lineId.startsWith('charge:')) return null;
+    const match = typeof line?.lineId === 'string' ? /^line-\d+:(\d+)$/.exec(line.lineId) : null;
+    if (match) return Number(match[1]);
+  }
+  return null;
+}
+
+function isChargeTaxSnapshot(sourceSnapshot: any): boolean {
+  if (typeof sourceSnapshot?.chargeKind === 'string' && sourceSnapshot.chargeKind.length > 0) {
+    return true;
+  }
+  const lines = sourceSnapshot?.lines;
+  return (
+    Array.isArray(lines) &&
+    lines.some(
+      (line: any) =>
+        (typeof line?.chargeKind === 'string' && line.chargeKind.length > 0) ||
+        (typeof line?.lineId === 'string' && line.lineId.startsWith('charge:')),
+    )
+  );
+}
+
 function allocateTaxSnapshotsWithTax(
   sourceRaw: unknown,
   weights: number[],
   snapshotWeights?: Array<number[] | null>,
   snapshotExclusions?: boolean[],
   minorFactor = 100,
+  snapshotWeightsByItemId?: Map<number, number[] | null>,
 ): TaxSnapshotAllocationResult {
   const parsed = parseTaxSnapshot(sourceRaw);
   const sourceText =
@@ -1037,6 +1068,28 @@ function allocateTaxSnapshotsWithTax(
   const snapshotTaxMinors = new Array(weights.length).fill(0);
   const exclusiveTaxMinors = new Array(weights.length).fill(0);
 
+  const isExcludedByItemId = (sourceSnapshot: any): boolean => {
+    if (isChargeTaxSnapshot(sourceSnapshot) || !snapshotWeightsByItemId) return false;
+    const itemId = snapshotItemId(sourceSnapshot);
+    return itemId !== null && !snapshotWeightsByItemId.has(itemId);
+  };
+
+  let nonChargeSnapshotIndex = 0;
+  const resolveSnapshotWeights = (sourceSnapshot: any, snapshotIndex: number): number[] => {
+    if (isChargeTaxSnapshot(sourceSnapshot)) {
+      return weights;
+    }
+    const itemId = snapshotItemId(sourceSnapshot);
+    const byId = itemId !== null ? snapshotWeightsByItemId?.get(itemId) : undefined;
+    const candidateWeights =
+      byId !== undefined
+        ? byId
+        : (snapshotWeights?.[nonChargeSnapshotIndex] ?? snapshotWeights?.[snapshotIndex]);
+    nonChargeSnapshotIndex += 1;
+    return Array.isArray(candidateWeights) && candidateWeights.length === weights.length
+      ? candidateWeights
+      : weights;
+  };
   sourceSnapshots.forEach((sourceSnapshot: any, snapshotIndex: number) => {
     if (
       !sourceSnapshot ||
@@ -1044,12 +1097,8 @@ function allocateTaxSnapshotsWithTax(
       !Array.isArray(sourceSnapshot.lines)
     )
       return;
-    if (snapshotExclusions?.[snapshotIndex]) return;
-    const candidateWeights = snapshotWeights?.[snapshotIndex];
-    const localWeights =
-      Array.isArray(candidateWeights) && candidateWeights.length === weights.length
-        ? candidateWeights
-        : weights;
+    if (snapshotExclusions?.[snapshotIndex] || isExcludedByItemId(sourceSnapshot)) return;
+    const localWeights = resolveSnapshotWeights(sourceSnapshot, snapshotIndex);
     const snapshotEntries: SnapshotTaxAllocation[] = [];
 
     sourceSnapshot.lines.forEach((sourceLine: any, lineIndex: number) => {
@@ -1109,19 +1158,31 @@ function allocateTaxSnapshotsWithTax(
   const childSnapshots = weights.map((_, childIndex) => {
     const childResult = JSON.parse(JSON.stringify(parsed));
     const childResultSnapshots = Array.isArray(childResult) ? childResult : [childResult];
+    let childNonChargeIndex = 0;
     sourceSnapshots.forEach((sourceSnapshot: any, snapshotIndex: number) => {
-      if (snapshotExclusions?.[snapshotIndex]) {
+      if (snapshotExclusions?.[snapshotIndex] || isExcludedByItemId(sourceSnapshot)) {
         childResultSnapshots[snapshotIndex] = null;
         return;
       }
       const childSnapshot = childResultSnapshots[snapshotIndex];
       if (!sourceSnapshot || !childSnapshot || !Array.isArray(sourceSnapshot.lines)) return;
       childSnapshot.splitAllocation = SPLIT_TAX_SNAPSHOT_VERSION;
-      const candidateWeights = snapshotWeights?.[snapshotIndex];
-      const localWeights =
-        Array.isArray(candidateWeights) && candidateWeights.length === weights.length
-          ? candidateWeights
-          : weights;
+      let localWeights: number[];
+      if (isChargeTaxSnapshot(sourceSnapshot)) {
+        localWeights = weights;
+      } else {
+        const itemId = snapshotItemId(sourceSnapshot);
+        const byId = itemId !== null ? snapshotWeightsByItemId?.get(itemId) : undefined;
+        const candidateWeights =
+          byId !== undefined
+            ? byId
+            : (snapshotWeights?.[childNonChargeIndex] ?? snapshotWeights?.[snapshotIndex]);
+        childNonChargeIndex += 1;
+        localWeights =
+          Array.isArray(candidateWeights) && candidateWeights.length === weights.length
+            ? candidateWeights
+            : weights;
+      }
       sourceSnapshot.lines.forEach((sourceLine: any, lineIndex: number) => {
         const line = childSnapshot.lines?.[lineIndex];
         if (!sourceLine || !line || typeof line !== 'object') return;
@@ -1197,6 +1258,12 @@ export function allocateTaxSnapshots(
 ): (string | null)[] {
   return allocateTaxSnapshotsWithTax(sourceRaw, weights, snapshotWeights, undefined, minorFactor)
     .snapshots;
+}
+
+function allocateSplitDiscount(discount: number, subtotals: number[], factor: number): number[] {
+  const shares = subtotals.map((value) => Math.round(value * factor));
+  const allocated = allocateMinorUnits(discount, shares);
+  return allocated.map((value) => value / factor);
 }
 
 function composeSplitTotals(
@@ -1452,6 +1519,7 @@ function collectLegacyTaxContribution(
   taxRatio: number,
   sourceBreakdownRaw?: unknown,
   minorFactor = 100,
+  breakdownSourceItems?: any[],
 ): LegacyTaxContribution {
   const taxWeights = new Array(weights.length).fill(0);
   const exclusiveWeights = new Array(weights.length).fill(0);
@@ -1466,7 +1534,7 @@ function collectLegacyTaxContribution(
   const persistedBreakdowns =
     sourceBreakdownRaw === undefined
       ? new Map<number, any>()
-      : getPersistedChildTaxBreakdowns(sourceBreakdownRaw, items);
+      : getPersistedChildTaxBreakdowns(sourceBreakdownRaw, breakdownSourceItems ?? items);
   for (const item of items) {
     if (
       ['cancelled', 'voided', 'void_adjustment', 'refunded'].includes(item.status) ||
@@ -1896,6 +1964,7 @@ export function syncUnpaidBillsForOrder(
       ];
     }),
   ) as Record<keyof typeof fields, number[]>;
+  allocations.discountAmount = allocateSplitDiscount(fields.discountAmount, allocations.subtotal, minorFactor);
   const allocatedTaxMinors = allocations.taxAmount.map((amount) =>
     Math.round(amount * minorFactor),
   );
@@ -1955,6 +2024,9 @@ export function syncUnpaidBillsForOrder(
       minorFactor,
       decimals,
     );
+  }
+  if (allocations.total.reduce((sum, value) => sum + Math.round(value * minorFactor), 0) !== fields.total) {
+    throw Object.assign(new Error('Split totals do not match the order'), { statusCode: 409 });
   }
   const sourceItems = db
     .prepare('SELECT * FROM order_items WHERE order_id = ? ORDER BY id')
@@ -2099,9 +2171,10 @@ router.post(
         // source check's own allocation rows, so siblings' shares stay unclaimed.
         const txnSnapshotItems = db
           .prepare(
-            "SELECT * FROM order_items WHERE order_id = ? AND status != 'cancelled' ORDER BY id",
+            "SELECT * FROM order_items WHERE order_id = ? AND status NOT IN ('cancelled', 'voided', 'void_adjustment', 'refunded') ORDER BY id",
           )
           .all(txnSource.order_id) as any[];
+        let txnOrderItemRows: any[] = txnSnapshotItems;
         let txnActiveItems: ReturnType<typeof projectOrderItems>;
         if (sourceGroupId) {
           const sourceAllocations = db
@@ -2122,6 +2195,7 @@ router.post(
           const orderItemRows = db
             .prepare('SELECT * FROM order_items WHERE order_id = ? ORDER BY id')
             .all(txnSource.order_id) as { id: number | string }[];
+          txnOrderItemRows = orderItemRows;
           if (
             sourceAllocations.some(
               (row) => !orderItemRows.some((item) => Number(item.id) === Number(row.order_item_id)),
@@ -2268,6 +2342,11 @@ router.post(
           allocations[field] = allocatedMinors.map((minor) => minor / minorFactor);
         }
 
+        allocations.discount_amount = allocateSplitDiscount(
+          Math.round(Number(txnSource.discount_amount || 0) * minorFactor),
+          allocations.subtotal,
+          minorFactor,
+        );
         const splitSourceCharges = parseAppliedCharges(txnSource.charges_breakdown);
         const splitChargeMinors = splitSourceCharges.map((charge) =>
           allocateMinorUnits(Math.round(charge.amount * minorFactor), preTaxWeights),
@@ -2284,26 +2363,29 @@ router.post(
         const snapshotItems = txnSnapshotItems.filter((item) =>
           hasSnapshotLines(item.tax_snapshot),
         );
+        const snapshotWeightsByItemId = new Map<number, number[] | null>();
         const snapshotWeights = snapshotItems.map((item) => {
-          if (['voided', 'void_adjustment'].includes(item.status)) return null;
-          return txnNormalized.map(
+          const itemCheckWeights = txnNormalized.map(
             (check: { items: { item: any; quantity: number }[] }) =>
               check.items.find((entry) => Number(entry.item.id) === Number(item.id))?.quantity || 0,
           );
+          snapshotWeightsByItemId.set(Number(item.id), itemCheckWeights);
+          return itemCheckWeights;
         });
-        const snapshotExclusions = snapshotItems.map((item) =>
-          ['voided', 'void_adjustment'].includes(item.status),
-        );
         const snapshotAllocation = allocateTaxSnapshotsWithTax(
           txnSource.tax_snapshot,
           weights,
           snapshotWeights,
-          snapshotExclusions,
+          undefined,
           minorFactor,
+          snapshotWeightsByItemId,
         );
         const sourceTaxMinor = Math.round(Number(txnSource.tax_amount || 0) * minorFactor);
-        const legacyTaxRatio = getTaxDiscountRatio(txnSource.subtotal, txnSource.discount_amount);
+        const legacyTaxRatio = sourceGroupId
+          ? 1
+          : getTaxDiscountRatio(txnSource.subtotal, txnSource.discount_amount);
         const legacyTaxItems = sourceGroupId ? txnActiveItems : txnSnapshotItems;
+        const legacyBreakdownItems = sourceGroupId ? txnOrderItemRows : txnSnapshotItems;
         const legacyContribution = collectLegacyTaxContribution(
           legacyTaxItems,
           weights,
@@ -2316,6 +2398,7 @@ router.post(
           legacyTaxRatio,
           txnSource.tax_breakdown,
           minorFactor,
+          legacyBreakdownItems,
         );
         const legacyAllocation = allocateLegacyTaxContribution(
           sourceTaxMinor,
@@ -2342,11 +2425,15 @@ router.post(
             decimals,
           );
         }
+        const splitTotal = allocations.total.reduce((sum, value) => sum + Math.round(value * minorFactor), 0);
+        if (splitTotal !== Math.round(Number(txnSource.total) * minorFactor)) {
+          throw Object.assign(new Error('Split totals do not match the original bill'), { statusCode: 409 });
+        }
         const resolvedTaxBreakdowns = allocateTaxBreakdown(
           txnSource.tax_breakdown,
           resolvedTaxMinors,
           weights,
-          getTaxBreakdownWeights(txnSource.tax_breakdown, legacyTaxItems, (item) =>
+          getTaxBreakdownWeights(txnSource.tax_breakdown, legacyBreakdownItems, (item) =>
             txnNormalized.map(
               (check: { items: { item: any; quantity: number }[] }) =>
                 check.items.find((entry) => Number(entry.item.id) === Number(item.id))?.quantity ||
@@ -2461,6 +2548,7 @@ router.post(
 );
 
 interface PaymentInput {
+  expected_balance?: number;
   method: string;
   payment_method_id?: number;
   amount?: number | string | null;
@@ -2715,8 +2803,8 @@ function preparePaymentBatch(
     bodyCustomerId === undefined || bodyCustomerId === null || bodyCustomerId === ''
       ? null
       : String(bodyCustomerId);
-  const order = db.prepare('SELECT customer_id FROM orders WHERE id = ?').get(bill.order_id) as
-    | { customer_id?: string | number | null }
+  const order = db.prepare('SELECT customer_id, status FROM orders WHERE id = ?').get(bill.order_id) as
+    | { customer_id?: string | number | null; status: string }
     | undefined;
   const associatedCustomerId = bill.customer_id || order?.customer_id || null;
   if (
@@ -2832,13 +2920,28 @@ function preparePaymentBatch(
     }
     if (key) seenTransactionKeys.add(key);
   }
-  if (bill.payment_status === 'refunded' || bill.payment_status === 'partially_refunded') {
+  if (order?.status === 'cancelled') {
+    throw paymentValidationError('Cannot accept payment on a cancelled order', 'order_cancelled', 409);
+  }
+  if (bill.payment_status === 'refunded' ||
+      (bill.payment_status === 'partially_refunded' && Number(bill.balance) <= 0)) {
     throw paymentValidationError('Cannot accept payment on a refunded bill', 'bill_refunded', 409);
   }
   const remainingCents = Math.max(
     0,
     Math.round((Number(bill.total) - Number(bill.paid_amount || 0)) * minorFactor),
   );
+  for (const payment of resolvedPayments) {
+    const expected = payment.expected_balance;
+    if (expected === undefined) continue;
+    if (typeof expected !== 'number' || !Number.isFinite(expected) || expected < 0 ||
+        !new Decimal(expected).mul(minorFactor).isInteger()) {
+      throw paymentValidationError('Invalid expected balance', 'payment_input_invalid');
+    }
+    if (Math.round(expected * minorFactor) !== remainingCents) {
+      throw paymentValidationError('Bill balance changed. Confirm the new amount', 'balance_changed', 409);
+    }
+  }
   const hasPositiveAmount = resolvedPayments.some((p) => {
     if (p.amount === null || p.amount === undefined) return false;
     const num = Number(p.amount);
@@ -3168,7 +3271,7 @@ export function reconcileOrderSettlement(
   } else {
     const unpaidSibling = db
       .prepare(
-        `SELECT 1 FROM bills WHERE order_id = ? AND payment_status NOT IN ('paid', 'refunded', 'partially_refunded') LIMIT 1`,
+        `SELECT 1 FROM bills WHERE order_id = ? AND (payment_status NOT IN ('paid', 'refunded', 'partially_refunded') OR (payment_status = 'partially_refunded' AND balance > 0)) LIMIT 1`,
       )
       .get(orderRow.id);
     orderFullyPaid = !unpaidSibling;
@@ -3194,6 +3297,19 @@ export function reconcileOrderSettlement(
   }
 
   return { orderFullyPaid, orderRow };
+}
+
+function computeNonWalletCashback(
+  cashback: number,
+  walletCents: number,
+  totalCents: number,
+): number {
+  const nonWalletCents = Math.max(0, totalCents - walletCents);
+  return new Decimal(cashback)
+    .mul(nonWalletCents)
+    .div(Math.max(1, totalCents))
+    .floor()
+    .toNumber();
 }
 
 export function completeExactBalanceSettlement(
@@ -3264,9 +3380,7 @@ export function completeExactBalanceSettlement(
       .filter((p: any) => p.method === 'wallet')
       .reduce((sum: number, p: any) => sum + Math.round(Number(p.amount || 0) * minorFactor), 0);
     const totalCents = Math.round(Number(newTotal) * minorFactor);
-    const finalCashback = Math.floor(
-      cashback * (1 - Math.min(1, walletCents / Math.max(1, totalCents))),
-    );
+    const finalCashback = computeNonWalletCashback(cashback, walletCents, totalCents);
     if (finalCashback > 0) {
       loyaltyPointsEarned = finalCashback;
       db.prepare(
@@ -3446,9 +3560,7 @@ function applyPaymentBatch(
       const walletCents = existingList
         .filter((p: any) => p.method === 'wallet')
         .reduce((sum: number, p: any) => sum + Math.round(Number(p.amount || 0) * minorFactor), 0);
-      const finalCashback = Math.floor(
-        cashback * (1 - Math.min(1, walletCents / Math.max(1, totalCents))),
-      );
+      const finalCashback = computeNonWalletCashback(cashback, walletCents, totalCents);
       if (finalCashback > 0) {
         db.prepare(
           `INSERT INTO loyalty_ledger (customer_id, bill_id, type, amount, description, created_at, updated_at) VALUES (?, ?, 'credit', ?, ?, ?, ?)`,
@@ -3499,7 +3611,10 @@ function applyPaymentBatch(
   const totalCents = Math.round(Number(bill.total || 0) * minorFactor);
   const newPaidCents = oldPaidCents + totalAppliedCents;
   const newBalanceCents = Math.max(0, totalCents - newPaidCents);
-  const paymentStatus = newBalanceCents === 0 ? 'paid' : 'partial';
+  const settled = newBalanceCents === 0;
+  const paymentStatus = bill.payment_status === 'partially_refunded'
+    ? 'partially_refunded'
+    : settled ? 'paid' : 'partial';
   const changedAt = now();
   const businessDayId = openBusinessDayId(db) ?? NO_BUSINESS_DAY_ID;
   const newPayments = prepared.map((line) => ({
@@ -3554,23 +3669,23 @@ function applyPaymentBatch(
     );
   db.prepare(
     `UPDATE bills SET paid_amount = ?, balance = ?, payment_status = ?, payment_details = ?,
-      settled_business_day_id = CASE WHEN ? = 'paid' THEN ? ELSE settled_business_day_id END,
-      paid_at = CASE WHEN ? = 'paid' THEN ? ELSE paid_at END, updated_at = ? WHERE id = ?`,
+      settled_business_day_id = CASE WHEN ? THEN ? ELSE settled_business_day_id END,
+      paid_at = CASE WHEN ? THEN ? ELSE paid_at END, updated_at = ? WHERE id = ?`,
   ).run(
     newPaidCents / minorFactor,
     newBalanceCents / minorFactor,
     paymentStatus,
     JSON.stringify(allPayments),
-    paymentStatus,
+    settled ? 1 : 0,
     businessDayId,
-    paymentStatus,
-    paymentStatus === 'paid' ? changedAt : null,
+    settled ? 1 : 0,
+    settled ? changedAt : null,
     changedAt,
     billId,
   );
   let loyaltyPointsEarned = 0;
   let orderFullyPaid = false;
-  if (paymentStatus === 'paid') {
+  if (settled) {
     const settlementResult = reconcileOrderSettlement(
       db,
       bill.order_id,
@@ -3588,9 +3703,7 @@ function applyPaymentBatch(
       const walletCents = allPayments
         .filter((p: any) => p.method === 'wallet')
         .reduce((sum: number, p: any) => sum + Math.round(Number(p.amount || 0) * minorFactor), 0);
-      const finalCashback = Math.floor(
-        cashback * (1 - Math.min(1, walletCents / Math.max(1, totalCents))),
-      );
+      const finalCashback = computeNonWalletCashback(cashback, walletCents, totalCents);
       if (finalCashback > 0) {
         db.prepare(
           `INSERT INTO loyalty_ledger (customer_id, bill_id, type, amount, description, created_at, updated_at) VALUES (?, ?, 'credit', ?, ?, ?, ?)`,
@@ -3841,9 +3954,9 @@ router.post(
       }
 
       const billStatus = (result.bill as { payment_status?: string } | undefined)?.payment_status;
-      if (billStatus === 'paid') {
+      if (billStatus === 'paid' || (billStatus === 'partially_refunded' && result.bill.balance === 0)) {
         notifyKdsUpdate();
-        if (billRow?.payment_status !== 'paid') {
+        if (billStatus === 'paid' && billRow?.payment_status !== 'paid') {
           void whatsapp
             .triggerBillPaidAutomation(Number(billId), {
               pointsEarned: result.loyaltyPointsEarned,
@@ -4108,9 +4221,9 @@ router.post(
       }
 
       const billStatus = (result.bill as { payment_status?: string } | undefined)?.payment_status;
-      if (billStatus === 'paid') {
+      if (billStatus === 'paid' || (billStatus === 'partially_refunded' && result.bill.balance === 0)) {
         notifyKdsUpdate();
-        if (billRow?.payment_status !== 'paid') {
+        if (billStatus === 'paid' && billRow?.payment_status !== 'paid') {
           void whatsapp
             .triggerBillPaidAutomation(Number(billId), {
               pointsEarned: result.loyaltyPointsEarned,

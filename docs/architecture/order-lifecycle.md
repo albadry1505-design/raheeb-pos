@@ -74,6 +74,24 @@ Order numbers are allocated inside the transaction. Request replay follows the
 The order starts `pending` with its totals snapshotted, and a `dine_in` order with a table marks the
 table `occupied`.
 
+### Deferred delivery collection (`pay_on_delivery`)
+
+In `prepaid` and `hybrid` venues, delivery orders can still be placed before payment by passing
+`pay_on_delivery: true` to `POST /api/orders` (in `postpaid` venues, delivery orders are always
+created unpaid). The flag is accepted only for `type: 'delivery'` and cannot be combined with
+`dispatch_policy: 'on_payment'` (`400` with `invalid_pay_on_delivery`).
+
+When creating a deferred delivery order (either `pay_on_delivery: true` or a `postpaid` delivery
+order), the API creates the initial `unpaid` bill inside the same SQLite transaction via
+`createOrSyncBillForOrder` and records `order_deferred_delivery_payment` in `order_audit_log`.
+Kitchen release still follows `shouldDeferRelease` (`released` immediately unless `scheduled_for`
+is set). Shift-close and business-day-close warnings read both open bills and legacy unbilled
+orders from `main/services/cash-day-close-guards.ts`, splitting in-period balances from strictly
+earlier carryover balances so nothing is double-counted. Delivery slip printing surfaces the unpaid
+balance and `expected_payment_method` (which is informational only and never records payment).
+Payment is collected later through `POST /api/bills/:id/payment`, attributing each payment to the
+shift/day where it was actually collected.
+
 ## Scheduled orders and kitchen release
 
 Takeaway and delivery orders in the main POS (desktop and browser) can defer kitchen release by

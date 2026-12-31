@@ -144,6 +144,15 @@ interface XReport {
   unpaidOrders?: {
     count: number;
     bill_count: number;
+    order_count?: number;
+    unbilled_order_count?: number;
+    pending_cents: number;
+  } | null;
+  unpaidCarryover?: {
+    count: number;
+    bill_count: number;
+    order_count?: number;
+    unbilled_order_count?: number;
     pending_cents: number;
   } | null;
 }
@@ -312,6 +321,7 @@ export function useCashClose() {
       })
       .then((res) => {
         if (!isActive()) return;
+        setXError(null);
         setXReport(res.data.xReport);
         const xr = res.data.xReport;
         if (Array.isArray(xr?.dayShifts)) {
@@ -319,13 +329,9 @@ export function useCashClose() {
           setDayShiftsSummary(xr.dayShiftsSummary ?? null);
         }
         // F3: prior close is now part of the X envelope. Prefill the
-        // opening-float input ONLY on a clean X fetch (xError stays null
-        // here) and ONLY when the backend reports a prior close. The
-        // GET /reports/x-report route returns null fields when no prior
-        // close exists; we use that as the explicit "no prior close"
-        // signal — transport errors set xError, leaving priorBusinessDate
-        // null WITHOUT triggering the noPriorCloseHint (F7 discipline).
-        if (!xError && xr) {
+        // opening-float input on a clean X fetch using prior close fields
+        // from GET /reports/x-report (transport errors never enter .then()).
+        if (xr) {
           if (xr.openingFloatCents !== null) {
             setOpeningFloatInput(
               unitAdapter.toDisplay(xr.openingFloatCents / minorFactor).toString(),

@@ -1206,11 +1206,13 @@ router.post(
         country,
         instagram_handle: settings.instagram_handle || '',
         customer_name: order.delivery_customer_name || customer?.name || '',
-        customer_phone: customer?.phone
-          ? customer.country_code && !customer.phone.startsWith(customer.country_code)
-            ? `${customer.country_code} ${customer.phone}`
-            : customer.phone
-          : '',
+        customer_phone:
+          order.delivery_customer_phone ||
+          (customer?.phone
+            ? customer.country_code && !customer.phone.startsWith(customer.country_code)
+              ? `${customer.country_code} ${customer.phone}`
+              : customer.phone
+            : ''),
         // One shared rule, so the receipt and the slip cannot disagree.
         show_customer_phone: shouldShowCustomerNumber({
           showOnReceipts: settings.bill_show_customer_phone !== 'false',
@@ -1644,11 +1646,13 @@ router.post(
             address?: string;
           })
         : undefined;
-      const phone = customer?.phone
-        ? customer.country_code && !customer.phone.startsWith(customer.country_code)
-          ? `${customer.country_code} ${customer.phone}`
-          : customer.phone
-        : '';
+      const phone =
+        order.delivery_customer_phone ||
+        (customer?.phone
+          ? customer.country_code && !customer.phone.startsWith(customer.country_code)
+            ? `${customer.country_code} ${customer.phone}`
+            : customer.phone
+          : '');
 
       const language = resolveTenantReceiptLanguages(db).primary;
       // The delivery exception, or the receipt setting when it is off. Blank only

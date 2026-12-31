@@ -56,7 +56,7 @@ async function main() {
     JSON.stringify([-1, -1]),
     'negative round-off uses signed largest-remainder allocation',
   );
-  const { authHeader } = seedOwnerUser(db);
+  const { authHeader, userId } = seedOwnerUser(db);
   seedCategory(db, 'split-cat', 'Split menu');
   seedProduct(db, 'split-coffee', 'split-cat', 'Coffee', 100);
   seedProduct(db, 'split-toast', 'split-cat', 'Toast', 90);
@@ -69,6 +69,7 @@ async function main() {
   });
   const { registerRoutes } = require('../main/routes/index');
   registerRoutes(app);
+  require('./helpers/test-setup').seedOpenPos(db, userId);
   const { baseUrl, server } = await startServer(app);
   try {
     assertEqual(
@@ -4149,6 +4150,142 @@ async function main() {
       'card',
       'card merge normalizes recorded payment method to lowercase canonical card',
     );
+
+    // Regression: voided item at index 0 with charge snapshot on split-check must align snapshots by lineId and never assign voided item's tax
+    const voidSnapOrderRes = await api(baseUrl, '/api/orders', {
+      method: 'POST',
+      body: {
+        type: 'dine_in',
+        guest_count: 2,
+        items: [
+          { product_id: 'split-coffee', quantity: 1 },
+          { product_id: 'split-toast', quantity: 2 },
+        ],
+      },
+      headers: authHeader,
+    });
+    assertEqualOrThrow(voidSnapOrderRes.status, 201, 'void-index-0 snapshot order created');
+    const voidSnapOrder = voidSnapOrderRes.data.order;
+    const voidSnapItem0 = voidSnapOrder.items.find((i: any) => i.product_id === 'split-coffee');
+    const voidSnapItem1 = voidSnapOrder.items.find((i: any) => i.product_id === 'split-toast');
+    db.prepare("UPDATE order_items SET status = 'voided' WHERE id = ?").run(voidSnapItem0.id);
+    const voidSnapBillRes = await api(baseUrl, '/api/bills/generate', {
+      method: 'POST',
+      body: { order_id: voidSnapOrder.id },
+      headers: authHeader,
+    });
+    const voidedItemSnap = {
+      lines: [{ lineId: `line-0001:${voidSnapItem0.id}`, grossAmount: '100', taxableBase: '100', taxAmount: '10', components: [{ label: 'Voided Item Tax', rate: '10', amount: '10.00' }] }],
+    };
+    const activeItemSnap = {
+      lines: [{ lineId: `line-0002:${voidSnapItem1.id}`, grossAmount: '180', taxableBase: '180', taxAmount: '2', components: [{ label: 'Active Item Tax', rate: '1.11', amount: '2.00' }] }],
+    };
+    const chargeOnlySnap = {
+      chargeKind: 'packaging',
+      lines: [{ lineId: 'charge:packaging', grossAmount: '20', taxableBase: '20', taxAmount: '1', components: [{ label: 'Charge Tax', rate: '5', amount: '1.00' }] }],
+    };
+    db.prepare('UPDATE bills SET tax_amount = 3, total = subtotal + 3, balance = subtotal + 3, tax_snapshot = ? WHERE id = ?').run(
+      JSON.stringify([voidedItemSnap, activeItemSnap, chargeOnlySnap]),
+      voidSnapBillRes.data.bill.id,
+    );
+    db.prepare('UPDATE order_items SET tax_snapshot = ?, tax_amount = 2 WHERE id = ?').run(
+      JSON.stringify(activeItemSnap),
+      voidSnapItem1.id,
+    );
+    const voidSnapSplit = await api(
+      baseUrl,
+      `/api/bills/${voidSnapBillRes.data.bill.id}/split-check`,
+      {
+        method: 'POST',
+        body: {
+          checks: [
+            { label: 'Active A', items: [{ order_item_id: voidSnapItem1.id, quantity: 1 }] },
+            { label: 'Active B', items: [{ order_item_id: voidSnapItem1.id, quantity: 1 }] },
+          ],
+        },
+        headers: authHeader,
+      },
+    );
+    assertEqualOrThrow(voidSnapSplit.status, 201, 'split with voided item at index 0 succeeds');
+    for (const child of voidSnapSplit.data.bills) {
+      const snaps = typeof child.tax_snapshot === 'string' ? JSON.parse(child.tax_snapshot) : child.tax_snapshot;
+      const labels = (Array.isArray(snaps) ? snaps : [snaps])
+        .flatMap((s: any) => s?.lines || [])
+        .flatMap((l: any) => l?.components || [])
+        .map((c: any) => c.label);
+      assertOrThrow(!labels.includes('Voided Item Tax'), 'voided item tax snapshot never leaks into split child');
+      assertOrThrow(labels.includes('Active Item Tax'), 'active item tax snapshot stays matched by lineId');
+      assertOrThrow(labels.includes('Charge Tax'), 'charge snapshot stays matched to bill weights');
+      assertEqualOrThrow(Number(child.tax_amount.toFixed(2)), 1.5, 'each split child receives half of active item + charge tax');
+    }
+
+    // Regression: re-split where first active item belongs solely to a paid sibling preserves legacy tax_breakdown
+    const resplitLegacyOrderRes = await api(baseUrl, '/api/orders', {
+      method: 'POST',
+      body: {
+        type: 'dine_in',
+        guest_count: 3,
+        items: [
+          { product_id: 'split-coffee', quantity: 1 },
+          { product_id: 'split-toast', quantity: 2 },
+        ],
+      },
+      headers: authHeader,
+    });
+    assertEqualOrThrow(resplitLegacyOrderRes.status, 201, 're-split legacy order created');
+    const rlo = resplitLegacyOrderRes.data.order;
+    const rlCoffee = rlo.items.find((i: any) => i.product_id === 'split-coffee');
+    const rlToast = rlo.items.find((i: any) => i.product_id === 'split-toast');
+    db.prepare('UPDATE order_items SET tax_amount = 10, tax_breakdown = ?, tax_snapshot = NULL WHERE id = ?').run(
+      JSON.stringify([{ title: 'Coffee Tax', rate: 10, amount: 10 }]),
+      rlCoffee.id,
+    );
+    db.prepare('UPDATE order_items SET tax_amount = 18, tax_breakdown = ?, tax_snapshot = NULL WHERE id = ?').run(
+      JSON.stringify([{ title: 'Toast Tax', rate: 10, amount: 18 }]),
+      rlToast.id,
+    );
+    const rlBillRes = await api(baseUrl, '/api/bills/generate', {
+      method: 'POST',
+      body: { order_id: rlo.id },
+      headers: authHeader,
+    });
+    db.prepare('UPDATE bills SET tax_amount = 28, total = subtotal + 28, balance = subtotal + 28, tax_snapshot = NULL, tax_breakdown = ? WHERE id = ?').run(
+      JSON.stringify([
+        { title: 'Coffee Tax', rate: 10, amount: 10 },
+        { title: 'Toast Tax', rate: 10, amount: 18 },
+      ]),
+      rlBillRes.data.bill.id,
+    );
+    const rlFirstSplit = await api(baseUrl, `/api/bills/${rlBillRes.data.bill.id}/split-check`, {
+      method: 'POST',
+      body: {
+        checks: [
+          { label: 'Coffee Guest', items: [{ order_item_id: rlCoffee.id, quantity: 1 }] },
+          { label: 'Toast Pair', items: [{ order_item_id: rlToast.id, quantity: 2 }] },
+        ],
+      },
+      headers: authHeader,
+    });
+    assertEqualOrThrow(rlFirstSplit.status, 201, 'first legacy split succeeds');
+    const rlSecondSplit = await api(baseUrl, `/api/bills/${rlFirstSplit.data.bills[1].id}/split-check`, {
+      method: 'POST',
+      body: {
+        checks: [
+          { label: 'Toast Guest 1', items: [{ order_item_id: rlToast.id, quantity: 1 }] },
+          { label: 'Toast Guest 2', items: [{ order_item_id: rlToast.id, quantity: 1 }] },
+        ],
+      },
+      headers: authHeader,
+    });
+    assertEqualOrThrow(rlSecondSplit.status, 201, 'second legacy re-split succeeds');
+    for (const child of rlSecondSplit.data.bills) {
+      const bd = typeof child.tax_breakdown === 'string' ? JSON.parse(child.tax_breakdown) : child.tax_breakdown;
+      const flat = Array.isArray(bd) ? bd.flat() : [];
+      const toastTax = flat.filter((c: any) => c.title === 'Toast Tax').reduce((s: number, c: any) => s + Number(c.amount), 0);
+      const coffeeTax = flat.filter((c: any) => c.title === 'Coffee Tax').reduce((s: number, c: any) => s + Number(c.amount), 0);
+      assertEqualOrThrow(Number(toastTax.toFixed(2)), 9, 're-split child receives its exact Toast Tax share');
+      assertEqualOrThrow(Number(coffeeTax.toFixed(2)), 0, 're-split child does not inherit sibling Coffee Tax');
+    }
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     closeDatabase();

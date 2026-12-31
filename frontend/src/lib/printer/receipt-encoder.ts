@@ -1767,10 +1767,13 @@ export function buildDetailedReceiptBytes(
       cols,
     ).newline();
   }
-  if (showCustomerPhone && order?.customer?.phone) {
+  const legacyCustomerPhone =
+    (order?.type === 'delivery' ? order?.delivery_customer_phone : null) ||
+    order?.customer?.phone;
+  if (showCustomerPhone && legacyCustomerPhone) {
     safePrinterText(
       enc,
-      `Customer No: ${resolveReceiptPhone(order.customer.phone, opts.maskCustomerPhone)}`,
+      `Customer No: ${resolveReceiptPhone(legacyCustomerPhone, opts.maskCustomerPhone)}`,
       warnings,
       false,
       arabicShaping,

@@ -521,6 +521,18 @@ export function OrderCard({
                 {order.delivery_zone_name}
               </span>
             )}
+            {order.type === 'delivery' &&
+              order.status !== 'cancelled' &&
+              payStatus !== 'paid' &&
+              payStatus !== 'refunded' && (
+                <span
+                  data-testid={`order-card-awaiting-collection-${order.id}`}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-medium bg-amber-100 text-amber-900 dark:bg-amber-950/50 dark:text-amber-200"
+                >
+                  {tOrders('awaitingCourierPayment')}
+                  {order.delivery_courier_name ? ` · ${order.delivery_courier_name}` : ''}
+                </span>
+              )}
 
             {order.table && (
               <span className="font-medium text-orange-600 dark:text-orange-400 bg-orange-50 dark:bg-orange-950/40 px-2 py-0.5 rounded-md">
@@ -626,14 +638,16 @@ export function OrderCard({
         <div className="px-4 py-2 bg-blue-50/50 dark:bg-blue-950/20 border-b border-blue-100/50 dark:border-blue-900/20 flex items-center justify-between min-h-[44px]">
           <div className="flex items-center gap-2 min-w-0 flex-1 py-1">
             <User size={14} className="text-blue-600 dark:text-blue-400 shrink-0" />
-            {order.customer || order.delivery_customer_name ? (
+            {order.customer || order.delivery_customer_name || order.delivery_customer_phone ? (
               <>
-                <span className="text-xs font-semibold text-blue-900 dark:text-blue-200 truncate">
-                  {order.delivery_customer_name || order.customer?.name}
-                </span>
-                {order.customer?.phone && (
+                {(order.delivery_customer_name || order.customer?.name) && (
+                  <span className="text-xs font-semibold text-blue-900 dark:text-blue-200 truncate">
+                    {order.delivery_customer_name || order.customer?.name}
+                  </span>
+                )}
+                {(order.delivery_customer_phone || order.customer?.phone) && (
                   <span className="text-xs text-blue-600 dark:text-blue-400 shrink-0">
-                    <Ltr>{order.customer.phone}</Ltr>
+                    <Ltr>{order.delivery_customer_phone || order.customer?.phone}</Ltr>
                   </span>
                 )}
                 {order.type === 'delivery' &&
@@ -977,7 +991,7 @@ export function OrderCard({
         </div>
 
         {/* Partial payment balance pill */}
-        {bill && payStatus === 'partial' && (
+        {bill && (payStatus === 'partial' || (payStatus === 'partially_refunded' && Number(bill.balance) > 0)) && (
           <div className="mt-2.5 p-2 rounded-lg bg-green-50/70 dark:bg-green-950/40 border border-green-200/60 dark:border-green-900/40 flex items-center justify-between text-xs">
             <span className="text-green-800 dark:text-green-300 flex items-center gap-1.5 font-medium">
               <CreditCard size={13} />

@@ -1181,6 +1181,13 @@ router.post(
       const parsedCsv = parseCSV(csv);
       const headers = new Set((parsedCsv[0] || []).map((header) => header.trim().toLowerCase()));
       const hasCategoryParentColumn = headers.has('category_parent');
+      const hasCategoryColumn = headers.has('category');
+      const hasDescriptionColumn = headers.has('description');
+      const hasCostColumn = headers.has('cost');
+      const hasCashbackColumn = headers.has('cashback_percent');
+      const hasTagsColumn = headers.has('tags');
+      const hasIsActiveColumn = headers.has('is_active');
+      const hasSkuColumn = headers.has('sku');
       const hasTaxCategoryColumn = headers.has('tax_category');
       const hasTaxBehaviorColumn = headers.has('tax_behavior');
       const rows = toObjects(parsedCsv);
@@ -1547,17 +1554,28 @@ router.post(
           // If an id is provided and matches an existing product, update it.
           if (existingProduct) {
             db.prepare(
-              `UPDATE products SET name=?, category_id=?, price=?, description=?, cost=?,
+              `UPDATE products SET name=?,
+           category_id=CASE WHEN ? = 1 THEN ? ELSE category_id END,
+           price=?,
+           description=CASE WHEN ? = 1 THEN ? ELSE description END,
+           cost=CASE WHEN ? = 1 THEN ? ELSE cost END,
            tax_type=?, tax_rate=?,
            tax_category_id=CASE WHEN ? = 1 THEN ? ELSE tax_category_id END,
            tax_behavior=CASE WHEN ? = 1 THEN ? ELSE tax_behavior END,
-           cb_percent=?, tags=?, is_active=?, sku=?, updated_at=?
+           cb_percent=CASE WHEN ? = 1 THEN ? ELSE cb_percent END,
+           tags=CASE WHEN ? = 1 THEN ? ELSE tags END,
+           is_active=CASE WHEN ? = 1 THEN ? ELSE is_active END,
+           sku=CASE WHEN ? = 1 THEN ? ELSE sku END,
+           updated_at=?
            WHERE id=?`,
             ).run(
               r.name,
+              hasCategoryColumn ? 1 : 0,
               categoryId,
               price,
+              hasDescriptionColumn ? 1 : 0,
               r.description || null,
+              hasCostColumn ? 1 : 0,
               cost,
               'none',
               0,
@@ -1565,9 +1583,13 @@ router.post(
               taxCategoryId,
               hasTaxBehaviorColumn ? 1 : 0,
               taxBehavior,
+              hasCashbackColumn ? 1 : 0,
               cbPercent,
+              hasTagsColumn ? 1 : 0,
               tagsJson,
+              hasIsActiveColumn ? 1 : 0,
               isActive,
+              hasSkuColumn ? 1 : 0,
               sku,
               now(),
               existingProduct.id,
@@ -1722,6 +1744,9 @@ router.post(
         },
       );
 
+      const hasCellValue = (raw: string | undefined | null): boolean =>
+        trimSpreadsheetEdge(raw ?? '') !== '';
+
       type AddonGroupImportPlan = {
         existing?: {
           id: string;
@@ -1733,6 +1758,7 @@ router.post(
         activeAddonNames: Set<string>;
         activeAddonCount: number;
         importedAddonNames: Set<string>;
+        isRequired: boolean;
         minSelection: number;
         maxSelection: number;
         boundsError: string | null;
@@ -1791,7 +1817,7 @@ router.post(
         if (!plan) {
           const existing = db
             .prepare(
-              'SELECT id, is_active, is_required, min_selection, max_selection FROM addon_groups WHERE name = ?',
+              'SELECT id, is_active, is_required, min_selection, max_selection FROM addon_groups WHERE name = ? COLLATE NOCASE ORDER BY is_active DESC, id ASC LIMIT 1',
             )
             .get(row.group_name) as AddonGroupImportPlan['existing'];
           const activeAddons = existing
@@ -1799,14 +1825,26 @@ router.post(
                 .prepare('SELECT name FROM addons WHERE addon_group_id = ? AND is_active = 1')
                 .all(existing.id) as { name: string }[])
             : [];
-          const minSelection = hasGroupMinColumn ? minResult.value : (existing?.min_selection ?? 0);
-          const maxSelection = hasGroupMaxColumn ? maxResult.value : (existing?.max_selection ?? 1);
-          if (minSelection > maxSelection) continue;
+          const isRequired =
+            hasGroupRequiredColumn && hasCellValue(row.group_required)
+              ? groupRequiredResult.value
+              : Boolean(existing?.is_required);
+          const minSelection =
+            hasGroupMinColumn && hasCellValue(row.group_min_select)
+              ? minResult.value
+              : (existing?.min_selection ?? 0);
+          const maxSelection =
+            hasGroupMaxColumn && hasCellValue(row.group_max_select)
+              ? maxResult.value
+              : (existing?.max_selection ?? 1);
+          const requiredMin = isRequired ? Math.max(1, minSelection) : minSelection;
+          if (requiredMin > maxSelection) continue;
           plan = {
             existing,
-            activeAddonNames: new Set(activeAddons.map((addon) => addon.name)),
+            activeAddonNames: new Set(activeAddons.map((addon) => addon.name.toLowerCase())),
             activeAddonCount: activeAddons.length,
             importedAddonNames: new Set(),
+            isRequired,
             minSelection,
             maxSelection,
             boundsError: null,
@@ -1814,23 +1852,31 @@ router.post(
           groupPlans.set(key, plan);
         }
 
-        const rowMinSelection = hasGroupMinColumn
-          ? minResult.value
-          : (plan.existing?.min_selection ?? 0);
-        const rowMaxSelection = hasGroupMaxColumn
-          ? maxResult.value
-          : (plan.existing?.max_selection ?? 1);
-        if (rowMinSelection > rowMaxSelection) continue;
-        plan.importedAddonNames.add(row.addon_name);
+        const rowIsRequired =
+          hasGroupRequiredColumn && hasCellValue(row.group_required)
+            ? groupRequiredResult.value
+            : Boolean(plan.existing?.is_required);
+        const rowMinSelection =
+          hasGroupMinColumn && hasCellValue(row.group_min_select)
+            ? minResult.value
+            : (plan.existing?.min_selection ?? 0);
+        const rowMaxSelection =
+          hasGroupMaxColumn && hasCellValue(row.group_max_select)
+            ? maxResult.value
+            : (plan.existing?.max_selection ?? 1);
+        const rowRequiredMin = rowIsRequired ? Math.max(1, rowMinSelection) : rowMinSelection;
+        if (rowRequiredMin > rowMaxSelection) continue;
+        plan.importedAddonNames.add(row.addon_name.toLowerCase());
       }
 
       for (const plan of groupPlans.values()) {
         const finalActiveAddonCount =
           plan.activeAddonCount +
           [...plan.importedAddonNames].filter((name) => !plan.activeAddonNames.has(name)).length;
-        if (plan.minSelection > plan.maxSelection) {
+        const requiredMin = plan.isRequired ? Math.max(1, plan.minSelection) : plan.minSelection;
+        if (requiredMin > plan.maxSelection) {
           plan.boundsError = 'group_min_select must not exceed group_max_select';
-        } else if (plan.minSelection > finalActiveAddonCount) {
+        } else if (requiredMin > finalActiveAddonCount) {
           plan.boundsError = `group_min_select cannot exceed the final number of active add-ons (${finalActiveAddonCount})`;
         }
       }
@@ -1928,15 +1974,30 @@ router.post(
             continue;
           }
 
+          const hasGroupRequiredValue = hasGroupRequiredColumn && hasCellValue(r.group_required);
+          const hasGroupMinValue = hasGroupMinColumn && hasCellValue(r.group_min_select);
+          const hasGroupMaxValue = hasGroupMaxColumn && hasCellValue(r.group_max_select);
+          const hasTrackInventoryValue =
+            hasTrackInventoryColumn && hasCellValue(r.track_inventory);
+          const hasLowStockThresholdValue =
+            hasLowStockThresholdColumn && hasCellValue(r.low_stock_threshold);
+          const hasStockValue = hasStockQuantityColumn && hasCellValue(r.stock_quantity);
+
           const key = r.group_name.toLowerCase();
           const groupPlan = groupPlans.get(key);
-          const effectiveMinSelection = hasGroupMinColumn
+          const effectiveIsRequired = hasGroupRequiredValue
+            ? groupRequiredResult.value
+            : Boolean(groupPlan?.existing?.is_required);
+          const effectiveMinSelection = hasGroupMinValue
             ? minResult.value
             : (groupPlan?.existing?.min_selection ?? 0);
-          const effectiveMaxSelection = hasGroupMaxColumn
+          const effectiveMaxSelection = hasGroupMaxValue
             ? maxResult.value
             : (groupPlan?.existing?.max_selection ?? 1);
-          if (effectiveMinSelection > effectiveMaxSelection) {
+          const effectiveRequiredMin = effectiveIsRequired
+            ? Math.max(1, effectiveMinSelection)
+            : effectiveMinSelection;
+          if (effectiveRequiredMin > effectiveMaxSelection) {
             failed++;
             errors.push(
               `Row ${i + 2} (${r.group_name}/${r.addon_name}): group_min_select must not exceed group_max_select`,
@@ -1953,7 +2014,7 @@ router.post(
           if (!groupId) {
             const existing = db
               .prepare(
-                'SELECT id, is_active, is_required, min_selection, max_selection FROM addon_groups WHERE name = ?',
+                'SELECT id, is_active, is_required, min_selection, max_selection FROM addon_groups WHERE name = ? COLLATE NOCASE ORDER BY is_active DESC, id ASC LIMIT 1',
               )
               .get(r.group_name) as
               | {
@@ -1966,13 +2027,13 @@ router.post(
               | undefined;
             if (existing) {
               groupId = existing.id;
-              const isRequired = hasGroupRequiredColumn
+              const isRequired = hasGroupRequiredValue
                 ? groupRequiredResult.value
                   ? 1
                   : 0
                 : existing.is_required;
-              const minSelection = hasGroupMinColumn ? minResult.value : existing.min_selection;
-              const maxSelection = hasGroupMaxColumn ? maxResult.value : existing.max_selection;
+              const minSelection = hasGroupMinValue ? minResult.value : existing.min_selection;
+              const maxSelection = hasGroupMaxValue ? maxResult.value : existing.max_selection;
               const settingsChanged =
                 existing.is_required !== isRequired ||
                 existing.min_selection !== minSelection ||
@@ -1998,9 +2059,9 @@ router.post(
               ).run(
                 groupId,
                 r.group_name,
-                hasGroupRequiredColumn && groupRequiredResult.value ? 1 : 0,
-                hasGroupMinColumn ? minResult.value : 0,
-                hasGroupMaxColumn ? maxResult.value : 1,
+                hasGroupRequiredValue && groupRequiredResult.value ? 1 : 0,
+                hasGroupMinValue ? minResult.value : 0,
+                hasGroupMaxValue ? maxResult.value : 1,
                 now(),
                 now(),
               );
@@ -2012,7 +2073,7 @@ router.post(
 
           const addonExists = db
             .prepare(
-              'SELECT id, is_active, price, track_inventory, low_stock_threshold FROM addons WHERE addon_group_id = ? AND name = ?',
+              'SELECT id, is_active, price, track_inventory, low_stock_threshold FROM addons WHERE addon_group_id = ? AND name = ? COLLATE NOCASE ORDER BY is_active DESC, id ASC LIMIT 1',
             )
             .get(groupId, r.addon_name) as
             | {
@@ -2034,16 +2095,16 @@ router.post(
              updated_at = ? WHERE id = ?`,
               ).run(
                 price,
-                hasTrackInventoryColumn ? 1 : 0,
+                hasTrackInventoryValue ? 1 : 0,
                 trackInventory,
-                hasLowStockThresholdColumn ? 1 : 0,
+                hasLowStockThresholdValue ? 1 : 0,
                 lowStockThreshold,
                 now(),
                 addonExists.id,
               );
               addonsReactivated++;
               rowChanged = true;
-              if (hasStockQuantityColumn) {
+              if (hasStockValue) {
                 applyImportedAddonStock(
                   db,
                   addonExists.id,
@@ -2054,10 +2115,10 @@ router.post(
                 );
               }
             } else {
-              const nextTrackInventory = hasTrackInventoryColumn
+              const nextTrackInventory = hasTrackInventoryValue
                 ? trackInventory
                 : addonExists.track_inventory;
-              const nextThreshold = hasLowStockThresholdColumn
+              const nextThreshold = hasLowStockThresholdValue
                 ? lowStockThreshold
                 : Number(addonExists.low_stock_threshold ?? 0);
               const detailsChanged =
@@ -2069,7 +2130,7 @@ router.post(
                   `UPDATE addons SET price = ?, track_inventory = ?, low_stock_threshold = ?, updated_at = ? WHERE id = ?`,
                 ).run(price, nextTrackInventory, nextThreshold, now(), addonExists.id);
               }
-              const stockBefore = hasStockQuantityColumn
+              const stockBefore = hasStockValue
                 ? Number(
                     (
                       db
@@ -2078,7 +2139,7 @@ router.post(
                     ).stock_quantity ?? 0,
                   )
                 : 0;
-              const stockChanged = hasStockQuantityColumn && stockBefore !== stockQuantity;
+              const stockChanged = hasStockValue && stockBefore !== stockQuantity;
               if (stockChanged) {
                 applyImportedAddonStock(
                   db,

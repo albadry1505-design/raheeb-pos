@@ -1203,6 +1203,7 @@ function sanitizeOrderSnapshot(value: unknown): unknown {
   // PII: the snapshot is a SELECT * spread, so a new free-text address or
   // courier-note column leaves the machine unless it is named here. Tests enforce that.
   delete safe.delivery_customer_name;
+  delete safe.delivery_customer_phone;
   delete safe.delivery_courier_name;
   delete safe.delivery_address;
   delete safe.delivery_note;

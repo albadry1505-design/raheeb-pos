@@ -207,6 +207,8 @@ export interface Order {
   delivery_mode?: 'private' | 'external' | null;
   /** Customer name entered for this delivery; printed on slips and receipts. */
   delivery_customer_name?: string | null;
+  /** Customer phone entered for this delivery; printed on slips and receipts. */
+  delivery_customer_phone?: string | null;
   /** Courier/driver name (mandatory for external delivery). */
   delivery_courier_name?: string | null;
   /** Address confirmed for this delivery; printed in full on the courier slip. */
@@ -331,6 +333,7 @@ export interface Bill {
   tax_breakdown?: { title: string; rate: number; amount: number }[] | null;
   tax_snapshot?: TaxSnapshot[] | TaxSnapshot | null;
   order?: Order;
+  customer?: Customer | null;
   /** Loyalty points credited for this bill when supplied by a bill/order API. */
   points_earned?: number;
   /** Loyalty points debited for this bill when supplied by a bill/order API. */

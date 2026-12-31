@@ -166,8 +166,10 @@ export function buildBillPrintData(bill: Bill, opts: BillBusinessOptions = {}): 
   ).customer;
   const customer =
     opts.useBillCustomer === true ? (billCustomer ?? order?.customer) : order?.customer;
-  const customerPhone = String(customer?.phone ?? '');
-  const customerCountryCode = String(customer?.country_code ?? '');
+  const orderDeliveryPhone =
+    order?.type === 'delivery' ? String(order?.delivery_customer_phone ?? '').trim() : '';
+  const customerPhone = orderDeliveryPhone || String(customer?.phone ?? '');
+  const customerCountryCode = orderDeliveryPhone ? '' : String(customer?.country_code ?? '');
   const rasterCustomerPhone =
     customerCountryCode && customerPhone && !customerPhone.startsWith(customerCountryCode)
       ? `${customerCountryCode} ${customerPhone}`

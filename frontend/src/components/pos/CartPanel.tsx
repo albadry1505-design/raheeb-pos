@@ -14,6 +14,7 @@ import {
   MapPin,
   SquarePen,
   Tag,
+  Phone,
   User,
   Users,
   StickyNote,
@@ -48,6 +49,7 @@ import { activeDeliveryZones } from '@/lib/delivery-zones';
 import { useDeliveryZonesStore } from '@/store/delivery-zones';
 import { getCurrencyFractionDigits } from '@countries';
 import { isTerminalItemStatus } from '../../../../shared/order-item-status';
+import { useTaxPreview } from '@/hooks/use-tax-preview';
 import { formatScheduledInstantForDisplay, parseScheduledForInput } from '@/lib/scheduled-time';
 
 interface Props {
@@ -55,6 +57,7 @@ interface Props {
   currency: string;
   submitting: boolean;
   onPlaceOrder: () => void;
+  onPlaceDeliveryUnpaid?: () => void;
   onQuickCashPay?: () => void;
   canQuickCashPay?: boolean;
   onSendToPayment?: () => void;
@@ -70,6 +73,8 @@ interface Props {
   onCancelExistingOrderMode?: () => void;
   deliveryCustomerNameError?: boolean;
   onClearDeliveryCustomerNameError?: () => void;
+  deliveryCustomerPhoneError?: boolean;
+  onClearDeliveryCustomerPhoneError?: () => void;
   deliveryCourierNameError?: boolean;
   onClearDeliveryCourierNameError?: () => void;
 }
@@ -226,6 +231,7 @@ export default function CartPanel({
   tables,
   submitting,
   onPlaceOrder,
+  onPlaceDeliveryUnpaid,
   onQuickCashPay,
   canQuickCashPay = false,
   onSendToPayment,
@@ -241,6 +247,8 @@ export default function CartPanel({
   onCancelExistingOrderMode,
   deliveryCustomerNameError = false,
   onClearDeliveryCustomerNameError,
+  deliveryCustomerPhoneError = false,
+  onClearDeliveryCustomerPhoneError,
   deliveryCourierNameError = false,
   onClearDeliveryCourierNameError,
 }: Props) {
@@ -290,7 +298,11 @@ export default function CartPanel({
     delivery: t('orderTypeDelivery'),
     online: t('orderTypeOnline'),
   };
-  const visibleOrderTypes = ORDER_TYPES.filter((type) => isRestaurant || type !== 'dine_in');
+  const visibleOrderTypes = ORDER_TYPES.filter(
+    (type) =>
+      (isRestaurant || type !== 'dine_in') &&
+      (type !== 'online' || existingOrder?.type === 'online'),
+  );
   const orderTypeMeasureKey = `${isRestaurant ? '1' : '0'}:${visibleOrderTypes.map((type) => orderTypeLabels[type]).join('|')}`;
 
   useIsomorphicLayoutEffect(() => {
@@ -313,7 +325,11 @@ export default function CartPanel({
       const availableWidth = currentTrack.clientWidth - inlinePadding;
       if (availableWidth <= 0) return;
 
-      const types = ORDER_TYPES.filter((type) => isRestaurant || type !== 'dine_in');
+      const types = ORDER_TYPES.filter(
+        (type) =>
+          (isRestaurant || type !== 'dine_in') &&
+          (type !== 'online' || existingOrder?.type === 'online'),
+      );
       const sampleFullModeButton = !isOrderTypeCompact
         ? (orderTypeLabelRefs.current[types[0]]?.parentElement ?? null)
         : null;
@@ -380,7 +396,7 @@ export default function CartPanel({
       cancelled = true;
       observer?.disconnect();
     };
-  }, [isRestaurant, orderTypeMeasureKey, cart.orderType, isOrderTypeCompact]);
+  }, [isRestaurant, orderTypeMeasureKey, cart.orderType, isOrderTypeCompact, existingOrder?.type]);
   const fmt = useFormatCurrency();
   const effectiveTimezone = storeTimezone || currentTenant?.timezone || 'UTC';
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -470,6 +486,22 @@ export default function CartPanel({
   const chargeTotal = appliedCharges.reduce(
     (sum, charge) => sum + (charge.waived ? 0 : charge.amount),
     0,
+  );
+  const showDeliveryEstimatedTotal = Boolean(selectedDeliveryZone && selectedDeliveryZone.price > 0);
+  const { tax: deliveryTaxPreview, loading: deliveryTaxPreviewLoading } = useTaxPreview(
+    showDeliveryEstimatedTotal ? cart.items : [],
+    cart.customerId,
+    undefined,
+    null,
+    showDeliveryEstimatedTotal
+      ? {
+          orderType: cart.orderType,
+          onlinePlatform: cart.onlinePlatform,
+          deliveryZoneId: selectedDeliveryZone?.id ?? null,
+          waivedChargeIds: Array.from(cart.waivedChargeIds),
+          optedInChargeIds: Array.from(cart.optedInChargeIds),
+        }
+      : undefined,
   );
   // A charge the merchant left off by default is never applied until the cashier
   // adds it, so it has to be listed here or there is no way to add it.
@@ -847,53 +879,138 @@ export default function CartPanel({
                 </p>
               )}
             </div>
-            {cart.deliveryMode === 'external' && (
-              <div>
-                <div
-                  className={`flex min-h-8 items-center gap-1.5 rounded-lg border bg-card px-2 py-0.5 text-xs transition-colors focus-within:ring-2 focus-within:ring-brand focus-within:border-brand ${
-                    deliveryCourierNameError && !cart.deliveryCourierName.trim()
-                      ? 'border-red-500 ring-1 ring-red-500/30'
-                      : cart.deliveryCourierName.trim()
-                        ? 'border-border/80'
-                        : 'border-amber-400/70 dark:border-amber-500/50'
-                  }`}
+            <div>
+              <div
+                className={`flex min-h-8 items-center gap-1.5 rounded-lg border bg-card px-2 py-0.5 text-xs transition-colors focus-within:ring-2 focus-within:ring-brand focus-within:border-brand ${
+                  deliveryCustomerPhoneError && !cart.deliveryCustomerPhone.trim()
+                    ? 'border-red-500 ring-1 ring-red-500/30'
+                    : cart.deliveryCustomerPhone.trim()
+                      ? 'border-border/80'
+                      : 'border-amber-400/70 dark:border-amber-500/50'
+                }`}
+              >
+                <Phone
+                  size={13}
+                  className={
+                    deliveryCustomerPhoneError && !cart.deliveryCustomerPhone.trim()
+                      ? 'shrink-0 text-red-500'
+                      : cart.deliveryCustomerPhone.trim()
+                        ? 'shrink-0 text-muted-foreground'
+                        : 'shrink-0 text-amber-600 dark:text-amber-400'
+                  }
+                />
+                <input
+                  id="pos-delivery-customer-phone-inline-input"
+                  data-testid="pos-delivery-customer-phone-inline-input"
+                  type="tel"
+                  inputMode="tel"
+                  dir="auto"
+                  required
+                  aria-required="true"
+                  aria-label={t('deliveryCustomerPhone')}
+                  aria-invalid={
+                    deliveryCustomerPhoneError && !cart.deliveryCustomerPhone.trim()
+                      ? 'true'
+                      : undefined
+                  }
+                  maxLength={30}
+                  value={cart.deliveryCustomerPhone}
+                  onChange={(e) => {
+                    cart.setDeliveryCustomerPhone(e.target.value.slice(0, 30));
+                    if (e.target.value.trim()) onClearDeliveryCustomerPhoneError?.();
+                  }}
+                  placeholder={t('deliveryCustomerPhonePlaceholder')}
+                  className="w-full min-w-0 bg-transparent text-xs font-medium text-foreground placeholder:text-muted-foreground outline-none"
+                />
+                <span aria-hidden="true" className="shrink-0 text-xs font-bold text-red-500">
+                  *
+                </span>
+              </div>
+              {deliveryCustomerPhoneError && !cart.deliveryCustomerPhone.trim() && (
+                <p
+                  role="alert"
+                  data-testid="pos-delivery-customer-phone-inline-error"
+                  className="mt-0.5 px-1 text-[11px] font-medium text-red-600 dark:text-red-400 leading-tight"
                 >
-                  <Bike
-                    size={13}
-                    className={
-                      deliveryCourierNameError && !cart.deliveryCourierName.trim()
-                        ? 'shrink-0 text-red-500'
-                        : cart.deliveryCourierName.trim()
-                          ? 'shrink-0 text-muted-foreground'
-                          : 'shrink-0 text-amber-600 dark:text-amber-400'
-                    }
-                  />
-                  <input
-                    id="pos-delivery-courier-name-inline-input"
-                    data-testid="pos-delivery-courier-name-inline-input"
-                    type="text"
-                    required
-                    aria-required="true"
-                    aria-label={t('deliveryCourierName')}
-                    aria-invalid={
-                      deliveryCourierNameError && !cart.deliveryCourierName.trim()
-                        ? 'true'
-                        : undefined
-                    }
-                    maxLength={100}
-                    value={cart.deliveryCourierName}
-                    onChange={(e) => {
-                      cart.setDeliveryCourierName(e.target.value.slice(0, 100));
-                      if (e.target.value.trim()) onClearDeliveryCourierNameError?.();
-                    }}
-                    placeholder={t('deliveryCourierNamePlaceholder')}
-                    className="w-full min-w-0 bg-transparent text-xs font-medium text-foreground placeholder:text-muted-foreground outline-none"
-                  />
+                  {t('deliveryCustomerPhoneRequired')}
+                </p>
+              )}
+              {cart.customer &&
+                ((cart.deliveryCustomerName.trim() &&
+                  cart.customer.name?.trim() &&
+                  cart.deliveryCustomerName.trim() !== cart.customer.name.trim()) ||
+                  (cart.deliveryCustomerPhone.trim() &&
+                    cart.customer.phone?.trim() &&
+                    cart.deliveryCustomerPhone.trim() !== cart.customer.phone.trim())) && (
+                  <p
+                    role="status"
+                    data-testid="pos-delivery-recipient-mismatch-warning"
+                    className="mt-0.5 px-1 text-[11px] font-medium text-amber-700 dark:text-amber-400 leading-tight"
+                  >
+                    {t('deliveryRecipientMismatchWarning', { name: cart.customer.name })}
+                  </p>
+                )}
+            </div>
+            <div>
+              <div
+                className={`flex min-h-8 items-center gap-1.5 rounded-lg border bg-card px-2 py-0.5 text-xs transition-colors focus-within:ring-2 focus-within:ring-brand focus-within:border-brand ${
+                  cart.deliveryMode === 'external' &&
+                  deliveryCourierNameError &&
+                  !cart.deliveryCourierName.trim()
+                    ? 'border-red-500 ring-1 ring-red-500/30'
+                    : cart.deliveryCourierName.trim()
+                      ? 'border-border/80'
+                      : cart.deliveryMode === 'external'
+                        ? 'border-amber-400/70 dark:border-amber-500/50'
+                        : 'border-border/80'
+                }`}
+              >
+                <Bike
+                  size={13}
+                  className={
+                    cart.deliveryMode === 'external' &&
+                    deliveryCourierNameError &&
+                    !cart.deliveryCourierName.trim()
+                      ? 'shrink-0 text-red-500'
+                      : cart.deliveryCourierName.trim()
+                        ? 'shrink-0 text-muted-foreground'
+                        : cart.deliveryMode === 'external'
+                          ? 'shrink-0 text-amber-600 dark:text-amber-400'
+                          : 'shrink-0 text-muted-foreground'
+                  }
+                />
+                <input
+                  id="pos-delivery-courier-name-inline-input"
+                  data-testid="pos-delivery-courier-name-inline-input"
+                  type="text"
+                  required={cart.deliveryMode === 'external'}
+                  aria-required={cart.deliveryMode === 'external' ? 'true' : undefined}
+                  aria-label={t('deliveryCourierName')}
+                  aria-invalid={
+                    cart.deliveryMode === 'external' &&
+                    deliveryCourierNameError &&
+                    !cart.deliveryCourierName.trim()
+                      ? 'true'
+                      : undefined
+                  }
+                  maxLength={100}
+                  value={cart.deliveryCourierName}
+                  onChange={(e) => {
+                    cart.setDeliveryCourierName(e.target.value.slice(0, 100));
+                    if (e.target.value.trim()) onClearDeliveryCourierNameError?.();
+                  }}
+                  placeholder={t('deliveryCourierNamePlaceholder')}
+                  className="w-full min-w-0 bg-transparent text-xs font-medium text-foreground placeholder:text-muted-foreground outline-none"
+                />
+                {cart.deliveryMode === 'external' && (
                   <span aria-hidden="true" className="shrink-0 text-xs font-bold text-red-500">
                     *
                   </span>
-                </div>
-                {deliveryCourierNameError && !cart.deliveryCourierName.trim() && (
+                )}
+              </div>
+              {cart.deliveryMode === 'external' &&
+                deliveryCourierNameError &&
+                !cart.deliveryCourierName.trim() && (
                   <p
                     role="alert"
                     data-testid="pos-delivery-courier-name-inline-error"
@@ -902,8 +1019,7 @@ export default function CartPanel({
                     {t('deliveryCourierNameRequired')}
                   </p>
                 )}
-              </div>
-            )}
+            </div>
             {activeZones.length > 0 && (
               <div className="flex min-h-8 items-center gap-1.5 rounded-lg border border-border/80 bg-card px-2 py-0.5 text-xs transition-colors focus-within:ring-2 focus-within:ring-brand focus-within:border-brand">
                 <MapPin
@@ -1320,7 +1436,11 @@ export default function CartPanel({
           <div className="flex items-center justify-between gap-2 text-xs font-semibold">
             <span>{t('estimatedTotal')}</span>
             <span className="tabular-nums text-foreground">
-              {fmt(cart.subtotal() + chargeTotal + selectedDeliveryZone.price)}
+              {deliveryTaxPreview
+                ? fmt(deliveryTaxPreview.total)
+                : deliveryTaxPreviewLoading
+                  ? '…'
+                  : fmt(cart.subtotal() + chargeTotal + selectedDeliveryZone.price)}
             </span>
           </div>
         )}
@@ -1522,6 +1642,38 @@ export default function CartPanel({
                 )}
               </Button>
             </>
+          ) : cart.orderType === 'delivery' &&
+            onPlaceDeliveryUnpaid &&
+            isPrepaidBilling(billingType, serviceModel, cart.orderType) ? (
+            <>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={onPlaceDeliveryUnpaid}
+                disabled={submitting || cart.items.length === 0 || Boolean(scheduleErrorMessage)}
+                className="flex-1 min-w-0 px-2.5 text-xs sm:text-sm"
+                data-testid="pos-pay-on-delivery-btn"
+              >
+                <span className="truncate">{t('payOnDelivery')}</span>
+              </Button>
+              <Button
+                onClick={onPlaceOrder}
+                disabled={submitting || cart.items.length === 0 || Boolean(scheduleErrorMessage)}
+                className={`flex-1 min-w-0 px-3 ${CHECKOUT_PRIMARY_CTA_CLASS}`}
+              >
+                <span className="truncate">
+                  {submitting ? t('placing') : t('placeOrderButton')}
+                </span>
+                {!submitting && (
+                  <span
+                    aria-hidden="true"
+                    className="hidden sm:inline-flex shrink-0 ms-1.5 px-1.5 py-0.5 rounded bg-white/20 text-[10px] font-mono font-medium"
+                  >
+                    Space
+                  </span>
+                )}
+              </Button>
+            </>
           ) : (
             <Button
               onClick={onPlaceOrder}
@@ -1586,6 +1738,8 @@ export default function CartPanel({
         scheduleErrorMessage={scheduleErrorMessage}
         deliveryCustomerNameError={deliveryCustomerNameError}
         onClearDeliveryCustomerNameError={onClearDeliveryCustomerNameError}
+        deliveryCustomerPhoneError={deliveryCustomerPhoneError}
+        onClearDeliveryCustomerPhoneError={onClearDeliveryCustomerPhoneError}
         deliveryCourierNameError={deliveryCourierNameError}
         onClearDeliveryCourierNameError={onClearDeliveryCourierNameError}
         customPaymentMethods={customPaymentMethods}

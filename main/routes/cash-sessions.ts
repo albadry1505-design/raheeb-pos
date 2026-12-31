@@ -24,7 +24,11 @@ import {
   nextZNumber,
 } from '../db';
 import { requirePermission } from '../services/authorization';
-import { findUnpaidInShiftOrders, sessionBusinessDate } from '../services/cash-day-close-guards';
+import {
+  findUnpaidCarryoverSummary,
+  findUnpaidInShiftOrders,
+  sessionBusinessDate,
+} from '../services/cash-day-close-guards';
 import { getDayShiftsReport } from '../services/day-shifts-summary';
 import {
   getOpenSession,
@@ -278,6 +282,10 @@ router.post('/open', requirePermission('cash.shifts.open'), (req: Request, res: 
         tenantBusinessDayStartTime(db),
       );
       const openManualDay = requireOpenBusinessDay(db);
+      const dayFloatRow = db
+        .prepare(`SELECT opening_float_cents FROM business_days WHERE id = ?`)
+        .get(openManualDay.id) as { opening_float_cents?: number } | undefined;
+      const dayOpeningFloatCents = Number(dayFloatRow?.opening_float_cents || 0);
       const openedAt = now();
       const insert = db
         .prepare(
@@ -300,13 +308,13 @@ router.post('/open', requirePermission('cash.shifts.open'), (req: Request, res: 
       // double-count there. When per-staff shifts are enabled, concurrent
       // shifts on the same business date sum their opening floats into the
       // day's opening_float row so day close equals the sum of all shifts.
-      if (openingFloatCents > 0) {
-        const floatScope = 'business_day_id = ?';
+      if (openingFloatCents > 0 && dayOpeningFloatCents === 0) {
         const existingFloat = db
           .prepare(`SELECT id FROM cash_drawer_movements
-            WHERE movement_type = 'opening_float' AND voided_at IS NULL AND ${floatScope}
+            WHERE movement_type = 'opening_float' AND voided_at IS NULL
+              AND business_day_id = ? AND business_date = ?
             ORDER BY id LIMIT 1`)
-          .get(openManualDay.id) as { id: number } | undefined;
+          .get(openManualDay.id, openBusinessDate) as { id: number } | undefined;
         if (!existingFloat) {
           db.prepare(
             `
@@ -375,7 +383,7 @@ router.get('/day-summary', requirePermission('cash.shifts.view'), (req: Request,
         : localDateInTimezone(new Date(), tenantTimezone(), tenantBusinessDayStartTime(db));
     const dayClosure = db
       .prepare(
-        `SELECT id, z_number, created_at FROM cash_closures WHERE business_date = ? AND scope = 'day' LIMIT 1`,
+        `SELECT id, z_number, created_at FROM cash_closures WHERE business_date = ? AND scope = 'day' ORDER BY (business_day_id IS NULL) DESC, id DESC LIMIT 1`,
       )
       .get(businessDate) as { id: number; z_number: number; created_at: string } | undefined;
     const report = getDayShiftsReport(db, businessDate, {
@@ -478,6 +486,7 @@ router.get(
       }
       const asOf = now();
       const unpaid = findUnpaidInShiftOrders(db, session, asOf);
+      const unpaidCarryover = findUnpaidCarryoverSummary(db, session.opened_at);
       const aggregates = computeSessionAggregates(db, session, asOf);
       const expectedCashCents = sessionExpectedCash(db, session, asOf, aggregates.cashMovements);
       res.json({
@@ -485,6 +494,7 @@ router.get(
         opened_by_name: session.opened_by_name,
         opened_at: session.opened_at,
         unpaid_in_shift: unpaid,
+        unpaid_carryover: unpaidCarryover,
         would_block_close: false,
         summary: {
           opening_float_cents: Number(session.opening_float_cents || 0),

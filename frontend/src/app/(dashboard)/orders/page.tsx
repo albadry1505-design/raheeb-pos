@@ -34,7 +34,7 @@ import { useConfirm } from '@/hooks/use-confirm';
 import type { Table, Product, ProductVariant, Customer, Addon } from '@/lib/types';
 import { cartItemToOrderItem } from '@/lib/cart-order-item';
 import type { Order, OrderItem, Bill } from '@/lib/types';
-import { getCurrencySymbol, getCountryByCode } from '@/lib/countries';
+import { getCurrencySymbol, getCountryByCode, getCurrencyMinorUnitFactor } from '@/lib/countries';
 import { useCurrencyUnitAdapter } from '@/hooks/useCurrencyUnitAdapter';
 import { getDiscountInputStep, normalizeFixedDiscountValue } from '@/lib/currency-input';
 import { isPrintCancelledOnTenantChangeError, usePrinterStore } from '@/hooks/usePrinter';
@@ -74,7 +74,7 @@ import {
 import { preferChildScopedBill } from '@/lib/printer/tax-components';
 import { fetchLoadedOrderPages } from '@/lib/orders-search';
 import { tenantCan } from '@/lib/permissions';
-import { cn } from '@/lib/utils';
+import { cn, fractionalQuantityStep, roundToQuantityPrecision } from '@/lib/utils';
 import { classifyOrderRequestFailure } from '@/lib/order-attempt';
 import {
   getCancelOrderFailureKind,
@@ -226,6 +226,15 @@ function OrdersTableQuerySync({
   const rawDateParam = searchParams?.get('date')?.trim() || '';
   const rawBusinessDayParam = searchParams?.get('business_day_id')?.trim() || '';
   const rawTabParam = searchParams?.get('tab')?.trim() || '';
+  const rawTypeParam = searchParams?.get('type')?.trim().toLowerCase() || '';
+  const rawDeliveryModeParam = searchParams?.get('delivery_mode')?.trim().toLowerCase() || '';
+  const typeParam = ['dine_in', 'takeaway', 'delivery', 'online'].includes(rawTypeParam)
+    ? rawTypeParam
+    : '';
+  const deliveryModeParam =
+    typeParam === 'delivery' && (rawDeliveryModeParam === 'private' || rawDeliveryModeParam === 'external')
+      ? rawDeliveryModeParam
+      : '';
   const dateParam = VALID_DATE_RE.test(rawDateParam) ? rawDateParam : '';
   const businessDayParam =
     VALID_ID_RE.test(rawBusinessDayParam) && Number(rawBusinessDayParam) > 0
@@ -233,13 +242,28 @@ function OrdersTableQuerySync({
       : '';
   const effectiveDateParam = businessDayParam ? '' : dateParam;
   const lastDayQueryRef = useRef<string>('');
+  const lastTypeParamRef = useRef<string>('');
+  const lastDeliveryModeParamRef = useRef<string>('');
 
   useEffect(() => {
+    const dayQueryKey = `${effectiveDateParam}|${businessDayParam}|${rawTabParam}|${typeParam}|${deliveryModeParam}`;
+    const dayQueryChanged = dayQueryKey !== lastDayQueryRef.current;
+    const prevTypeParam = lastTypeParamRef.current;
+    const prevDeliveryModeParam = lastDeliveryModeParamRef.current;
+
     onFiltersChange((prev) => {
       const nextType =
-        tableParam !== '' && prev.type !== '' && prev.type !== 'dine_in' ? '' : prev.type;
-      const dayQueryKey = `${effectiveDateParam}|${businessDayParam}|${rawTabParam}`;
-      const dayQueryChanged = dayQueryKey !== lastDayQueryRef.current;
+        tableParam !== '' && prev.type !== '' && prev.type !== 'dine_in'
+          ? ''
+          : dayQueryChanged && (typeParam !== '' || prevTypeParam !== '')
+            ? typeParam
+            : prev.type;
+      const nextDeliveryMode =
+        nextType !== 'delivery'
+          ? ''
+          : dayQueryChanged && (deliveryModeParam !== '' || prevDeliveryModeParam !== '')
+            ? deliveryModeParam
+            : prev.deliveryMode;
       const nextDate = dayQueryChanged && effectiveDateParam !== '' ? effectiveDateParam : prev.date;
       const nextBusinessDayId =
         dayQueryChanged && businessDayParam !== '' ? businessDayParam : prev.businessDayId;
@@ -247,6 +271,7 @@ function OrdersTableQuerySync({
       if (
         prev.table === tableParam &&
         prev.type === nextType &&
+        prev.deliveryMode === nextDeliveryMode &&
         prev.date === resolvedDate &&
         prev.businessDayId === nextBusinessDayId
       ) {
@@ -256,21 +281,32 @@ function OrdersTableQuerySync({
         ...prev,
         table: tableParam,
         type: nextType,
+        deliveryMode: nextDeliveryMode,
         date: resolvedDate,
         businessDayId: nextBusinessDayId,
       };
     });
 
-    const dayQueryKey = `${effectiveDateParam}|${businessDayParam}|${rawTabParam}`;
-    if (dayQueryKey !== lastDayQueryRef.current) {
+    if (dayQueryChanged) {
       lastDayQueryRef.current = dayQueryKey;
+      lastTypeParamRef.current = typeParam;
+      lastDeliveryModeParamRef.current = deliveryModeParam;
       if ((UNIFIED_ORDER_TABS as readonly string[]).includes(rawTabParam)) {
         onTabChange(rawTabParam as FilterType);
       } else if (effectiveDateParam !== '' || businessDayParam !== '') {
         onTabChange('all');
       }
     }
-  }, [tableParam, effectiveDateParam, businessDayParam, rawTabParam, onFiltersChange, onTabChange]);
+  }, [
+    tableParam,
+    effectiveDateParam,
+    businessDayParam,
+    rawTabParam,
+    typeParam,
+    deliveryModeParam,
+    onFiltersChange,
+    onTabChange,
+  ]);
 
   return null;
 }
@@ -443,7 +479,7 @@ export default function OrdersPage() {
     }[]
   >([]);
   const [addingItems, setAddingItems] = useState(false);
-  const [appendOutcomeUnknown, setAppendOutcomeUnknown] = useState(false);
+  const [appendUnknownOrderId, setAppendUnknownOrderId] = useState<string | null>(null);
   const [addonPickerProduct, setAddonPickerProduct] = useState<Product | null>(null);
   const addItemsAttemptRef = useRef<AppendAttempt | null>(null);
   const appendAttemptStorageRef = useRef<AppendAttemptStorage | null>(null);
@@ -1079,7 +1115,7 @@ export default function OrdersPage() {
         const cleared = clearAppendAttempt(getAppendAttemptStorage(), pendingAttempt!);
         if (addItemsAttemptRef.current?.idempotencyKey !== pendingAttempt!.idempotencyKey) return;
         addItemsAttemptRef.current = null;
-        setAppendOutcomeUnknown(false);
+        setAppendUnknownOrderId(null);
         toast.success(
           cleared
             ? tOrders('itemsAdded', { count: pendingAttempt!.items.length })
@@ -1110,10 +1146,10 @@ export default function OrdersPage() {
         if (failure.trusted && failure.outcome === 'not_applied') {
           const cleared = clearAppendAttempt(getAppendAttemptStorage(), pendingAttempt!);
           if (cleared) addItemsAttemptRef.current = null;
-          setAppendOutcomeUnknown(!cleared);
+          setAppendUnknownOrderId(cleared ? null : String(pendingAttempt!.orderId));
           toast.error(`${tPos('operationNotSaved')} ${tPos('operationCorrectAndRetry')}`);
         } else {
-          setAppendOutcomeUnknown(true);
+          setAppendUnknownOrderId(String(pendingAttempt!.orderId));
           toast.error(
             failure.trusted && failure.outcome === 'applied'
               ? `${tPos('operationMayHaveCompleted')} ${tPos('appendCompleteCheckOrders')}`
@@ -1342,9 +1378,6 @@ export default function OrdersPage() {
     }
 
     if (posOrderType === 'delivery') {
-      if (order.customer.name) {
-        cartStore.setDeliveryCustomerName(order.customer.name);
-      }
       if (order.customer.address) {
         cartStore.setDeliveryAddress(order.customer.address);
       }
@@ -1528,7 +1561,7 @@ export default function OrdersPage() {
     if (bill && paidOrderId !== null && Number.isFinite(paidOrderId)) {
       syncOrderBillInState(paidOrderId, {
         ...bill,
-        payment_status: 'paid',
+        payment_status: bill.payment_status === 'partially_refunded' ? 'partially_refunded' : 'paid',
         balance: 0,
         paid_amount: bill.total,
       });
@@ -1613,15 +1646,57 @@ export default function OrdersPage() {
   const canQuickCashPay =
     tenantCan(currentTenant, 'payments.take') && tenantCan(currentTenant, 'bills.generate');
 
+  const deliveryQuickCashConfirmOpenRef = useRef(false);
   const handleQuickCashPay = async (order: Order) => {
-    if (quickPayingOrderId !== null || generatingBill !== null || !canQuickCashPay) return;
+    if (
+      quickPayingOrderId !== null ||
+      generatingBill !== null ||
+      !canQuickCashPay ||
+      deliveryQuickCashConfirmOpenRef.current
+    ) {
+      return;
+    }
+    const orderBills = getOrderBills(order);
+    const payableBill =
+      orderBills.find((b) => isBillPayableForCheckout(b) && !b.split_group_id) ?? null;
+    if (orderBills.length > 0 && !payableBill) {
+      return;
+    }
+    const dueAmount = payableBill
+      ? Number(payableBill.balance ?? payableBill.total ?? order.total) || 0
+      : Number(order.total) || 0;
+    if (order.type === 'delivery') {
+      const warningParts = [
+        tPos('deliveryQuickCashConfirmBodyOrder', {
+          number: order.order_number,
+          amount: fmt(dueAmount),
+          method: tPos('methodCash'),
+        }),
+      ];
+      if (order.release_status !== 'scheduled' && order.status !== 'completed') {
+        warningParts.push(tPos('earlyPaymentCompletionNote'));
+      }
+      deliveryQuickCashConfirmOpenRef.current = true;
+      let confirmed = false;
+      try {
+        confirmed = await confirm(warningParts.join('\n\n'), {
+          title: tPos('deliveryQuickCashConfirmTitle'),
+          confirmLabel: tPos('deliveryQuickCashConfirmAction'),
+        });
+      } finally {
+        deliveryQuickCashConfirmOpenRef.current = false;
+      }
+      if (!confirmed) return;
+    }
     setQuickPayingOrderId(order.id);
     const tenantAtStart = currentTenant?.id ?? null;
     try {
       const result = await quickPayExistingOrderWithCash({
         orderId: order.id,
-        existingBill: order.bill,
+        existingBill: payableBill,
+        expectedBalance: dueAmount,
         customerId: order.customer_id,
+        userId: activeUserId,
       });
       if ((useAuthStore.getState().currentTenant?.id ?? null) !== tenantAtStart) return;
 
@@ -1639,7 +1714,7 @@ export default function OrdersPage() {
             earned > 0
               ? tPos('paymentRecordedWithPoints', { points: earned })
               : tPos('paymentRecorded'),
-          totalFormatted: fmt(Number(settledBill.total) || 0),
+          totalFormatted: fmt(dueAmount),
           printLabel: tPos('quickPaymentPrint'),
           onPrint: async () => {
             await handlePrint(settledBill.id, {
@@ -1686,7 +1761,13 @@ export default function OrdersPage() {
         return;
       }
 
-      toast.error(tPos('paymentFailed'));
+      toast.error(
+        result.displayCode === 'balance_changed'
+          ? tPos('paymentBalanceChanged')
+          : result.displayCode === 'order_cancelled'
+            ? tPos('chargeOrderCancelled')
+            : tPos('paymentFailed'),
+      );
       void fetchOrders(undefined, { refreshLoadedPages: true });
     } finally {
       setQuickPayingOrderId(null);
@@ -1829,11 +1910,13 @@ export default function OrdersPage() {
 
   const handlePrintDeliverySlip = async (order: Order) => {
     const customer = order.customer;
-    const phone = customer?.phone
-      ? customer.country_code && !customer.phone.startsWith(customer.country_code)
-        ? `${customer.country_code} ${customer.phone}`
-        : customer.phone
-      : '';
+    const phone =
+      order.delivery_customer_phone ||
+      (customer?.phone
+        ? customer.country_code && !customer.phone.startsWith(customer.country_code)
+          ? `${customer.country_code} ${customer.phone}`
+          : customer.phone
+        : '');
     setPrintingSlipOrderId(order.id);
     try {
       const warnings = await printDeliverySlip(order, {
@@ -1890,6 +1973,13 @@ export default function OrdersPage() {
     }
   };
 
+  const notifyDeliverySlipReprintIfNeeded = (orderId: number) => {
+    const matched = orders.find((candidate) => candidate.id === orderId);
+    if (matched?.type === 'delivery' && matched.bill?.payment_status !== 'paid') {
+      toast(tOrders('reprintDeliverySlipHint'), { icon: '🖨️', duration: 6000 });
+    }
+  };
+
   const deleteItem = async (orderId: number, itemId: number) => {
     if (!canCancelItems) {
       toast.error(tOrders('onlyOwnersRemove'));
@@ -1907,6 +1997,7 @@ export default function OrdersPage() {
         reason: tOrders('removedByManager'),
       });
       toast.success(tOrders('itemRemoved'));
+      notifyDeliverySlipReprintIfNeeded(orderId);
       fetchOrders(undefined, { refreshLoadedPages: true });
     } catch (error) {
       if (isScheduledEditLockedError(error)) {
@@ -1939,6 +2030,7 @@ export default function OrdersPage() {
         approver_id: effectiveApproverId || undefined,
       });
       toast.success(tOrders('itemVoided'));
+      notifyDeliverySlipReprintIfNeeded(voidItemModal.orderId);
       setVoidItemModal(null);
       fetchOrders(undefined, { refreshLoadedPages: true });
     } catch (error) {
@@ -1959,6 +2051,7 @@ export default function OrdersPage() {
     try {
       await api.patch(`/orders/${orderId}/items/${itemId}/restore`);
       toast.success(tOrders('itemRestored'));
+      notifyDeliverySlipReprintIfNeeded(orderId);
       fetchOrders(undefined, { refreshLoadedPages: true });
     } catch (error) {
       if (isScheduledEditLockedError(error)) {
@@ -2049,6 +2142,12 @@ export default function OrdersPage() {
         { headers: operationHeaders(operationId) },
       );
       toast.success(tOrders('discountApplied'));
+      if (
+        discountModal.order.type === 'delivery' &&
+        discountModal.order.bill?.payment_status !== 'paid'
+      ) {
+        toast(tOrders('reprintDeliverySlipHint'), { icon: '🖨️', duration: 6000 });
+      }
       fetchOrders(undefined, { refreshLoadedPages: true });
     } catch (error) {
       const failure = classifyOrderRequestFailure(error, {
@@ -2121,7 +2220,11 @@ export default function OrdersPage() {
   }, [addItemsOrder, tOrders]);
 
   const handleAddItemToSelection = (product: Product) => {
-    if ((product.addon_groups || []).length > 0 || (product.variants || []).length > 0) {
+    if (
+      (product.addon_groups || []).length > 0 ||
+      (product.variants || []).length > 0 ||
+      fractionalQuantityStep(product) !== null
+    ) {
       setAddonPickerProduct(product);
       return;
     }
@@ -2175,8 +2278,16 @@ export default function OrdersPage() {
   };
 
   const handleUpdateSelectionQty = (key: string, quantity: number) => {
-    if (quantity < 1) return;
-    setSelectedItems((prev) => prev.map((i) => (i.key === key ? { ...i, quantity } : i)));
+    setSelectedItems((prev) =>
+      prev.map((i) => {
+        if (i.key !== key) return i;
+        const step = fractionalQuantityStep(i.product);
+        const minQty = step ?? 1;
+        if (quantity < minQty - 1e-9) return i;
+        const normalized = step !== null ? roundToQuantityPrecision(quantity, step) : quantity;
+        return { ...i, quantity: normalized };
+      }),
+    );
   };
 
   const handleUpdateSelectionNotes = (key: string, notes: string) => {
@@ -2186,7 +2297,13 @@ export default function OrdersPage() {
   };
 
   const handleSubmitAddItems = async () => {
-    if (!addItemsOrder || selectedItems.length === 0 || appendOutcomeUnknown) return;
+    if (
+      !addItemsOrder ||
+      selectedItems.length === 0 ||
+      (appendUnknownOrderId !== null && appendUnknownOrderId === String(addItemsOrder.id))
+    ) {
+      return;
+    }
     setAddingItems(true);
     const operationId = createOperationReference();
     let attempt: AppendAttempt | null = null;
@@ -2223,7 +2340,7 @@ export default function OrdersPage() {
       );
       const cleared = clearAppendAttempt(storage, attempt);
       addItemsAttemptRef.current = null;
-      setAppendOutcomeUnknown(false);
+      setAppendUnknownOrderId(null);
       toast.success(
         cleared
           ? tOrders('itemsAdded', { count: selectedItems.length })
@@ -2247,10 +2364,10 @@ export default function OrdersPage() {
         if (failure.trusted && failure.outcome === 'not_applied') {
           const cleared = clearAppendAttempt(getAppendAttemptStorage(), attempt);
           if (cleared) addItemsAttemptRef.current = null;
-          setAppendOutcomeUnknown(!cleared);
+          setAppendUnknownOrderId(cleared ? null : String(attempt.orderId));
           toast.error(`${tPos('operationNotSaved')} ${tPos('operationCorrectAndRetry')}`);
         } else {
-          setAppendOutcomeUnknown(true);
+          setAppendUnknownOrderId(String(attempt.orderId));
           toast.error(
             failure.trusted && failure.outcome === 'applied'
               ? `${tPos('operationMayHaveCompleted')} ${tPos('appendCompleteCheckOrders')}`
@@ -2271,9 +2388,15 @@ export default function OrdersPage() {
             correlationId: operationId,
           });
         }
-        setAppendOutcomeUnknown(false);
+        const pendingConflict =
+          error instanceof Error && error.message === 'A previous append attempt is still pending';
+        if (!pendingConflict) {
+          setAppendUnknownOrderId((prev) =>
+            addItemsOrder && prev === String(addItemsOrder.id) ? null : prev,
+          );
+        }
         toast.error(
-          error instanceof Error && error.message === 'A previous append attempt is still pending'
+          pendingConflict
             ? `${tPos('appendOutcomeUnknown')} ${tPos('appendCompleteCheckOrders')}`
             : tOrders('addItemsFailed'),
         );
@@ -2376,7 +2499,7 @@ export default function OrdersPage() {
     filters.deliveryMode !== '' ||
     filters.table !== '' ||
     hasDayFilter;
-  const minorFactor = 10 ** unitAdapter.maxDecimals;
+  const minorFactor = getCurrencyMinorUnitFactor(currentTenant?.currency || '');
 
   const renderEmptyOrdersState = () => {
     if (
@@ -3543,12 +3666,13 @@ export default function OrdersPage() {
             <h2 className="text-lg font-bold text-foreground mb-4">
               {tOrders('addItems')} #<Ltr>{addItemsOrder.order_number}</Ltr>
             </h2>
-            {appendOutcomeUnknown && (
+            {appendUnknownOrderId !== null && (
               <p
                 role="alert"
                 className="mb-4 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950 dark:border-amber-800/40 dark:bg-amber-950/40 dark:text-amber-100"
               >
-                {tPos('appendOutcomeUnknown')} {tPos('appendCompleteCheckOrders')}
+                {tPos('appendOutcomeUnknown')} {tPos('appendCompleteCheckOrders')}{' '}
+                {appendUnknownOrderId !== String(addItemsOrder.id) ? `(#${appendUnknownOrderId})` : ''}
               </p>
             )}
 
@@ -3632,14 +3756,22 @@ export default function OrdersPage() {
                     </div>
                     <div className="flex items-center gap-1">
                       <button
-                        onClick={() => handleUpdateSelectionQty(item.key, item.quantity - 1)}
+                        onClick={() => {
+                          const step = fractionalQuantityStep(item.product) ?? 1;
+                          handleUpdateSelectionQty(item.key, item.quantity - step);
+                        }}
                         className="w-6 h-6 rounded bg-gray-200 text-muted-foreground text-xs hover:bg-gray-300"
                       >
                         -
                       </button>
-                      <span className="w-6 text-center text-sm font-medium">{item.quantity}</span>
+                      <span className="min-w-6 px-1 text-center text-sm font-medium">
+                        {item.quantity}
+                      </span>
                       <button
-                        onClick={() => handleUpdateSelectionQty(item.key, item.quantity + 1)}
+                        onClick={() => {
+                          const step = fractionalQuantityStep(item.product) ?? 1;
+                          handleUpdateSelectionQty(item.key, item.quantity + step);
+                        }}
                         className="w-6 h-6 rounded bg-gray-200 text-muted-foreground text-xs hover:bg-gray-300"
                       >
                         +
@@ -3664,7 +3796,12 @@ export default function OrdersPage() {
               <Button
                 size="sm"
                 onClick={handleSubmitAddItems}
-                disabled={selectedItems.length === 0 || addingItems || appendOutcomeUnknown}
+                disabled={
+                  selectedItems.length === 0 ||
+                  addingItems ||
+                  (appendUnknownOrderId !== null &&
+                    appendUnknownOrderId === String(addItemsOrder.id))
+                }
                 className="bg-green-600 hover:bg-green-700 text-white"
               >
                 <Plus size={14} className="me-1.5" />

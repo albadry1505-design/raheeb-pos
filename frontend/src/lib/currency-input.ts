@@ -65,11 +65,13 @@ export function formatAmountForDisplay(value: number, format: AmountFormat): str
 }
 
 export function getDiscountInputStep(maxDecimals: number, discountType: CurrencyDiscountType): string {
-  return discountType === 'percentage' || maxDecimals === 0 ? '1' : '0.01';
+  return discountType === 'percentage' || maxDecimals <= 0
+    ? '1'
+    : (10 ** -maxDecimals).toFixed(maxDecimals);
 }
 
 export function normalizeFixedDiscountValue(value: number, maxDecimals: number): number {
-  return roundCurrencyValue(value, maxDecimals === 0 ? 0 : 2);
+  return roundCurrencyValue(value, maxDecimals);
 }
 
 export function roundCurrencyValue(value: number, maxDecimals: number): number {

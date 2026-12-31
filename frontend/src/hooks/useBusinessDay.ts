@@ -103,6 +103,15 @@ export interface BusinessDayDetail {
   unpaidOrders: {
     count: number;
     bill_count: number;
+    order_count?: number;
+    unbilled_order_count?: number;
+    pending_cents: number;
+  } | null;
+  unpaidCarryover?: {
+    count: number;
+    bill_count: number;
+    order_count?: number;
+    unbilled_order_count?: number;
     pending_cents: number;
   } | null;
 }
@@ -130,10 +139,30 @@ export function useBusinessDay() {
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [printing, setPrinting] = useState(false);
   const [hasPrintedFresh, setHasPrintedFresh] = useState(false);
+  const refreshSeqRef = useRef(0);
+  const activeUserId = user?.id != null ? String(user.id) : null;
+  const [syncedUserId, setSyncedUserId] = useState<string | null>(activeUserId);
+  if (syncedUserId !== activeUserId) {
+    setSyncedUserId(activeUserId);
+    setCurrentDay(null);
+    setLatestClosedDay(null);
+    setViewedClosedDay(null);
+    setModalOpen(false);
+    setError(null);
+    setLoading(true);
+    setSubmitError(null);
+    setFloatInput('0');
+    setCountedInput('');
+    setNotesInput('');
+  }
 
   const refresh = useCallback(async () => {
+    const seq = ++refreshSeqRef.current;
     try {
       const res = await api.get('/business-days/current');
+      if (seq !== refreshSeqRef.current) {
+        return { openDay: null, lastClosed: null, error: null as string | null };
+      }
       const openDay = (res.data?.day ?? null) as BusinessDayDetail | null;
       const lastClosed = (res.data?.latest_closed_day ?? null) as BusinessDayDetail | null;
       setCurrentDay(openDay);
@@ -141,35 +170,41 @@ export function useBusinessDay() {
       setError(null);
       return { openDay, lastClosed, error: null as string | null };
     } catch (err: unknown) {
+      if (seq !== refreshSeqRef.current) {
+        return { openDay: null, lastClosed: null, error: null as string | null };
+      }
       const message = axios.isAxiosError(err)
         ? err.response?.data?.error || err.message
         : 'Failed to load business day status';
       setError(message);
       return { openDay: null, lastClosed: null, error: message };
     } finally {
-      setLoading(false);
+      if (seq === refreshSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
     let cancelled = false;
+    const seq = ++refreshSeqRef.current;
     api
       .get('/business-days/current')
       .then((res) => {
-        if (cancelled) return;
+        if (cancelled || seq !== refreshSeqRef.current) return;
         setCurrentDay((res.data?.day ?? null) as BusinessDayDetail | null);
         setLatestClosedDay((res.data?.latest_closed_day ?? null) as BusinessDayDetail | null);
         setError(null);
       })
       .catch((err: unknown) => {
-        if (cancelled) return;
+        if (cancelled || seq !== refreshSeqRef.current) return;
         const message = axios.isAxiosError(err)
           ? err.response?.data?.error || err.message
           : 'Failed to load business day status';
         setError(message);
       })
       .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (!cancelled && seq === refreshSeqRef.current) setLoading(false);
       });
     return () => {
       cancelled = true;

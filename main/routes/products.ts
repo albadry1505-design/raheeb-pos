@@ -904,6 +904,7 @@ function normalizeVariants(
       inventoryDeductionQuantity = candidate.inventory_deduction_quantity;
     }
     if (inventoryProductId && inventoryDeductionQuantity === null) inventoryDeductionQuantity = 1;
+    if (!inventoryProductId) inventoryDeductionQuantity = null;
 
     // The portion is optional on the wire so a client that does not know about
     // it keeps working: absent means one portion for a new variant and "keep
@@ -1976,8 +1977,18 @@ router.put('/:id', requirePermission('catalog.manage'), (req: Request, res: Resp
     const actorUserId = String(
       (req as Request & { user?: { userId?: string } }).user?.userId || '',
     );
+    const nextInventoryProductId = hasInventoryProductId
+      ? inventory_product_id || null
+      : ((product as { inventory_product_id?: string | null }).inventory_product_id ?? null);
+    const existingDeductionQuantity = (
+      product as { inventory_deduction_quantity?: number | null }
+    ).inventory_deduction_quantity;
+    let effectiveHasDeductionQuantity = hasInventoryDeductionQuantity;
     let normalizedInventoryDeductionQuantity: number | null = null;
-    if (hasInventoryDeductionQuantity) {
+    if (hasInventoryProductId && !nextInventoryProductId) {
+      effectiveHasDeductionQuantity = true;
+      normalizedInventoryDeductionQuantity = null;
+    } else if (hasInventoryDeductionQuantity) {
       if (inventory_deduction_quantity === null) {
         normalizedInventoryDeductionQuantity = null;
       } else if (
@@ -1989,6 +2000,13 @@ router.put('/:id', requirePermission('catalog.manage'), (req: Request, res: Resp
       } else {
         normalizedInventoryDeductionQuantity = 1;
       }
+    } else if (
+      hasInventoryProductId &&
+      nextInventoryProductId &&
+      (existingDeductionQuantity === null || existingDeductionQuantity === undefined)
+    ) {
+      effectiveHasDeductionQuantity = true;
+      normalizedInventoryDeductionQuantity = 1;
     }
 
     const addonGroupValidation = validateAddonGroupIds(db, addon_group_ids, String(req.params.id));
@@ -2048,7 +2066,7 @@ router.put('/:id', requirePermission('catalog.manage'), (req: Request, res: Resp
         weight_precision: weight_precision ?? null,
         has_inventory_product_id: hasInventoryProductId ? 1 : 0,
         inventory_product_id: hasInventoryProductId ? inventory_product_id || null : null,
-        has_inventory_deduction_quantity: hasInventoryDeductionQuantity ? 1 : 0,
+        has_inventory_deduction_quantity: effectiveHasDeductionQuantity ? 1 : 0,
         inventory_deduction_quantity: normalizedInventoryDeductionQuantity,
         has_description: hasDescription ? 1 : 0,
         description: normalizeNullableString(description),

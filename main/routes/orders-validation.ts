@@ -7,6 +7,7 @@ const DEFAULT_MAX_ORDER_NOTES_LENGTH = 200;
 const DEFAULT_MAX_ITEM_NOTES_LENGTH = 100;
 const DEFAULT_MAX_CUSTOMER_ADDRESS_LENGTH = 300;
 const DEFAULT_MAX_DELIVERY_CUSTOMER_NAME_LENGTH = 100;
+const DEFAULT_MAX_DELIVERY_CUSTOMER_PHONE_LENGTH = 30;
 const DEFAULT_MAX_DELIVERY_COURIER_NAME_LENGTH = 100;
 const DEFAULT_MAX_DELIVERY_ADDRESS_LENGTH = 300;
 const DEFAULT_MAX_DELIVERY_NOTE_LENGTH = 200;
@@ -140,6 +141,30 @@ export function validateDeliveryCustomerName(
     trimmed || null,
     'Delivery customer name',
     'DELIVERY_CUSTOMER_NAME_TOO_LONG',
+  );
+}
+
+/** Mandatory customer phone for delivery orders, bounded for printed slips and receipts. */
+export function validateDeliveryCustomerPhone(
+  db: SettingsLookup,
+  phone: string | null | undefined,
+  options?: { required?: boolean },
+): void {
+  const trimmed = typeof phone === 'string' ? phone.trim() : '';
+  if (options?.required && trimmed.length === 0) {
+    throw diagnosticError(
+      'Delivery customer phone is required',
+      'DELIVERY_CUSTOMER_PHONE_REQUIRED',
+      400,
+    );
+  }
+  validateNoteLength(
+    db,
+    'max_delivery_customer_phone_length',
+    DEFAULT_MAX_DELIVERY_CUSTOMER_PHONE_LENGTH,
+    trimmed || null,
+    'Delivery customer phone',
+    'DELIVERY_CUSTOMER_PHONE_TOO_LONG',
   );
 }
 

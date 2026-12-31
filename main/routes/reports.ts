@@ -26,9 +26,11 @@ import { aggregateTaxComponents } from '../services/tax-components';
 import { getTenantCurrency } from '../services/refund';
 import { getCurrencyMinorUnitFactor, resolveRegionalSnapshot } from '../countries';
 import {
+  findUnpaidCarryoverSummary,
   openSessionsBlockingDayClose,
   sessionBusinessDate,
   shiftUnpaidBillsInWindow,
+  unpaidBillsInDateRange,
 } from '../services/cash-day-close-guards';
 import { getDayShiftsReport } from '../services/day-shifts-summary';
 import type { CashSessionRow } from '../services/shift-session-gate';
@@ -40,6 +42,11 @@ import {
   paymentMethodBreakdown,
   sessionExpectedCash,
 } from './cash-closures';
+import {
+  aggregateManualBusinessDay,
+  getShiftsForBusinessDay,
+  type BusinessDayRow,
+} from './business-days';
 import { getCurrencyFractionDigits } from '../countries';
 import { roundCurrencyCost } from '../services/supplies';
 import { orderItemExTaxRevenueSql, settledItemExTaxRevenueSql } from '../services/report-item-revenue';
@@ -71,6 +78,11 @@ import {
   serializeCustomerSalesCsv,
   serializeCustomerSalesXlsx,
 } from '../services/customer-sales-export';
+import {
+  buildDeliveryReportData,
+  DeliveryReportError,
+  type DeliveryReportMode,
+} from '../services/delivery-report';
 import {
   serializeXReportCsv,
   serializeXReportHtml,
@@ -1072,6 +1084,42 @@ router.get(
 
       const allDeliveryRows = db
         .prepare(`
+        WITH selected_orders AS (
+          SELECT o.id
+          FROM orders o
+          WHERE ${whereSql}
+        ),
+        bill_refunds AS (
+          SELECT r.bill_id, COALESCE(SUM(r.amount_cents), 0) AS refunded_cents
+          FROM refunds r
+          JOIN bills b ON b.id = r.bill_id
+          WHERE b.order_id IN (SELECT id FROM selected_orders)
+          GROUP BY r.bill_id
+        ),
+        order_billing AS (
+          SELECT
+            b.order_id,
+            COUNT(*) AS bill_count,
+            MIN(b.bill_number) AS first_bill_number,
+            SUM(CASE WHEN b.payment_status = 'paid' THEN 1 ELSE 0 END) AS paid_bills,
+            SUM(CASE WHEN b.payment_status = 'refunded' THEN 1 ELSE 0 END) AS refunded_bills,
+            SUM(CASE WHEN b.payment_status = 'partially_refunded' THEN 1 ELSE 0 END) AS partially_refunded_bills,
+            SUM(CASE WHEN b.payment_status IN ('partial', 'partially_paid') THEN 1 ELSE 0 END) AS partial_bills,
+            SUM(CASE WHEN b.payment_status NOT IN ('paid', 'refunded') AND COALESCE(b.balance, b.total, 0) > 0 THEN 1 ELSE 0 END) AS open_bills,
+            COALESCE(SUM(CAST(ROUND(COALESCE(b.paid_amount, 0) * ?) AS INTEGER)), 0) AS paid_cents,
+            COALESCE(SUM(
+              CASE
+                WHEN b.payment_status NOT IN ('paid', 'refunded') AND COALESCE(b.balance, b.total, 0) > 0
+                THEN CAST(ROUND(COALESCE(b.balance, b.total, 0) * ?) AS INTEGER)
+                ELSE 0
+              END
+            ), 0) AS balance_cents,
+            COALESCE(SUM(COALESCE(br.refunded_cents, 0)), 0) AS refunded_cents
+          FROM bills b
+          LEFT JOIN bill_refunds br ON br.bill_id = b.id
+          WHERE b.order_id IN (SELECT id FROM selected_orders)
+          GROUP BY b.order_id
+        )
         SELECT
           o.id,
           o.order_number,
@@ -1084,13 +1132,28 @@ router.get(
           o.delivery_address,
           COALESCE(o.delivery_charge, 0) AS delivery_charge,
           COALESCE(o.total, 0) AS total,
-          c.name AS linked_customer_name
+          c.name AS linked_customer_name,
+          COALESCE(ob.bill_count, 0) AS bill_count,
+          ob.first_bill_number,
+          COALESCE(ob.paid_bills, 0) AS paid_bills,
+          COALESCE(ob.refunded_bills, 0) AS refunded_bills,
+          COALESCE(ob.partially_refunded_bills, 0) AS partially_refunded_bills,
+          COALESCE(ob.partial_bills, 0) AS partial_bills,
+          COALESCE(ob.open_bills, 0) AS open_bills,
+          COALESCE(ob.paid_cents, 0) AS paid_cents,
+          CASE
+            WHEN COALESCE(ob.bill_count, 0) = 0 AND COALESCE(o.total, 0) > 0
+            THEN CAST(ROUND(COALESCE(o.total, 0) * ?) AS INTEGER)
+            ELSE COALESCE(ob.balance_cents, 0)
+          END AS balance_cents,
+          COALESCE(ob.refunded_cents, 0) AS refunded_cents
         FROM orders o
         LEFT JOIN customers c ON c.id = o.customer_id
-        WHERE ${whereSql}
+        LEFT JOIN order_billing ob ON ob.order_id = o.id
+        WHERE o.id IN (SELECT id FROM selected_orders)
         ORDER BY o.created_at DESC, o.id DESC
       `)
-        .all(...baseParams) as Array<{
+        .all(...baseParams, minorFactor, minorFactor, minorFactor) as Array<{
         id: number;
         order_number: string;
         status: string;
@@ -1103,26 +1166,77 @@ router.get(
         delivery_charge: number;
         total: number;
         linked_customer_name: string | null;
+        bill_count: number;
+        first_bill_number: string | null;
+        paid_bills: number;
+        refunded_bills: number;
+        partially_refunded_bills: number;
+        partial_bills: number;
+        open_bills: number;
+        paid_cents: number;
+        balance_cents: number;
+        refunded_cents: number;
       }>;
 
       type BucketAgg = {
         count: number;
         completedCount: number;
+        paidCount: number;
+        unpaidCount: number;
+        partialCount: number;
+        refundedCount: number;
         deliveryChargeMinor: number;
         orderTotalMinor: number;
+        collectedMinor: number;
+        refundedMinor: number;
+        pendingMinor: number;
       };
       const emptyBucket = (): BucketAgg => ({
         count: 0,
         completedCount: 0,
+        paidCount: 0,
+        unpaidCount: 0,
+        partialCount: 0,
+        refundedCount: 0,
         deliveryChargeMinor: 0,
         orderTotalMinor: 0,
+        collectedMinor: 0,
+        refundedMinor: 0,
+        pendingMinor: 0,
       });
       const finalizeBucket = (bucket: BucketAgg) => ({
         count: bucket.count,
         completedCount: bucket.completedCount,
+        paidCount: bucket.paidCount,
+        unpaidCount: bucket.unpaidCount,
+        partialCount: bucket.partialCount,
+        refundedCount: bucket.refundedCount,
         deliveryChargeTotal: bucket.deliveryChargeMinor / minorFactor,
         orderTotal: bucket.orderTotalMinor / minorFactor,
+        collectedTotal: bucket.collectedMinor / minorFactor,
+        refundedTotal: bucket.refundedMinor / minorFactor,
+        netCollectedTotal: (bucket.collectedMinor - bucket.refundedMinor) / minorFactor,
+        pendingTotal: bucket.pendingMinor / minorFactor,
       });
+
+      const deriveOrderPaymentStatus = (row: (typeof allDeliveryRows)[number]): string => {
+        const billCount = Number(row.bill_count || 0);
+        const paidCents = Number(row.paid_cents || 0);
+        const balanceCents = Number(row.balance_cents || 0);
+        if (billCount === 0) return balanceCents > 0 ? 'unpaid' : 'paid';
+        const openBills = Number(row.open_bills || 0);
+        const paidBills = Number(row.paid_bills || 0);
+        const refundedBills = Number(row.refunded_bills || 0);
+        const partiallyRefundedBills = Number(row.partially_refunded_bills || 0);
+        const partialBills = Number(row.partial_bills || 0);
+        if (balanceCents > 0) {
+          return paidCents > 0 || paidBills > 0 || partialBills > 0 ? 'partial' : 'unpaid';
+        }
+        if (refundedBills === billCount) return 'refunded';
+        if (partiallyRefundedBills > 0 || refundedBills > 0) return 'partially_refunded';
+        if (openBills === 0 && paidBills > 0) return 'paid';
+        return paidCents > 0 ? 'paid' : 'unpaid';
+      };
 
       const totalAgg = emptyBucket();
       const modeAgg = {
@@ -1131,23 +1245,51 @@ router.get(
         unspecified: emptyBucket(),
       };
       const zoneMap = new Map<string, { zoneName: string } & BucketAgg>();
-      const courierMap = new Map<string, { courierName: string } & BucketAgg>();
+      const courierMap = new Map<
+        string,
+        { courierName: string; delivery_mode: 'private' | 'external' | 'unspecified' } & BucketAgg
+      >();
+      let unassignedCourierCount = 0;
 
       const toMinor = (value: number) => Math.round((Number(value) || 0) * minorFactor);
       const addToBucket = (bucket: BucketAgg, row: (typeof allDeliveryRows)[number]) => {
+        const paymentStatus = deriveOrderPaymentStatus(row);
+        const paidMinor = Number(row.paid_cents || 0);
+        const refundedMinor = Number(row.refunded_cents || 0);
+        const balanceMinor = Number(row.balance_cents || 0);
         bucket.count += 1;
         if (row.status === 'completed') bucket.completedCount += 1;
+        if (paymentStatus === 'paid') bucket.paidCount += 1;
+        if (balanceMinor > 0) bucket.unpaidCount += 1;
+        if (paymentStatus === 'partial') bucket.partialCount += 1;
+        if (paymentStatus === 'refunded' || paymentStatus === 'partially_refunded') {
+          bucket.refundedCount += 1;
+        }
         bucket.deliveryChargeMinor += toMinor(row.delivery_charge);
         bucket.orderTotalMinor += toMinor(row.total);
+        bucket.collectedMinor += paidMinor;
+        bucket.refundedMinor += refundedMinor;
+        bucket.pendingMinor += balanceMinor;
       };
 
       for (const row of allDeliveryRows) {
-        addToBucket(totalAgg, row);
-        const mode =
+        const mode: 'private' | 'external' | 'unspecified' =
           row.delivery_mode === 'private' || row.delivery_mode === 'external'
             ? row.delivery_mode
             : 'unspecified';
         addToBucket(modeAgg[mode], row);
+      }
+
+      const filteredRows = modeFilterRaw
+        ? allDeliveryRows.filter((row) => row.delivery_mode === modeFilterRaw)
+        : allDeliveryRows;
+
+      for (const row of filteredRows) {
+        const mode: 'private' | 'external' | 'unspecified' =
+          row.delivery_mode === 'private' || row.delivery_mode === 'external'
+            ? row.delivery_mode
+            : 'unspecified';
+        addToBucket(totalAgg, row);
 
         const zoneName = (row.delivery_zone_name ?? '').trim();
         if (zoneName) {
@@ -1157,63 +1299,37 @@ router.get(
         }
 
         const courierName = (row.delivery_courier_name ?? '').trim();
-        if (mode === 'external' && courierName) {
-          const existing = courierMap.get(courierName) ?? { courierName, ...emptyBucket() };
+        if (courierName) {
+          const courierKey = `${mode}::${courierName.toLowerCase()}`;
+          const existing = courierMap.get(courierKey) ?? {
+            courierName,
+            delivery_mode: mode,
+            ...emptyBucket(),
+          };
           addToBucket(existing, row);
-          courierMap.set(courierName, existing);
+          courierMap.set(courierKey, existing);
+        } else {
+          unassignedCourierCount += 1;
         }
       }
 
-      const filteredRows = modeFilterRaw
-        ? allDeliveryRows.filter((row) => row.delivery_mode === modeFilterRaw)
-        : allDeliveryRows;
       const slicedRows = filteredRows.slice(0, limit);
 
-      // Batch bill metadata lookup without duplicating order rows when split bills exist.
-      const billInfoByOrder = new Map<
-        number,
-        { bill_number: string | null; payment_status: string | null }
-      >();
-      const orderIds = slicedRows.map((row) => row.id);
-      if (orderIds.length > 0) {
-        const placeholders = orderIds.map(() => '?').join(',');
-        const bills = db
-          .prepare(`
-          SELECT order_id, bill_number, payment_status
-          FROM bills
-          WHERE order_id IN (${placeholders})
-          ORDER BY order_id, id
-        `)
-          .all(...orderIds) as Array<{
-          order_id: number;
-          bill_number: string | null;
-          payment_status: string | null;
-        }>;
-        for (const bill of bills) {
-          const current = billInfoByOrder.get(bill.order_id);
-          if (!current) {
-            billInfoByOrder.set(bill.order_id, {
-              bill_number: bill.bill_number ?? null,
-              payment_status: bill.payment_status ?? null,
-            });
-          } else if (
-            current.payment_status !== bill.payment_status &&
-            current.payment_status !== 'partial'
-          ) {
-            // Multiple split bills with mixed statuses surface as partial.
-            current.payment_status = 'partial';
-          }
-        }
-      }
-
       const orders = slicedRows.map((row) => {
-        const billInfo = billInfoByOrder.get(row.id);
+        const paymentStatus = deriveOrderPaymentStatus(row);
+        const billCount = Number(row.bill_count || 0);
         return {
           id: row.id,
           order_number: row.order_number,
-          bill_number: billInfo?.bill_number ?? null,
+          bill_number: row.first_bill_number ?? null,
+          bill_count: billCount,
           status: row.status,
-          payment_status: billInfo?.payment_status ?? null,
+          payment_status: paymentStatus,
+          paid_amount: Number(row.paid_cents || 0) / minorFactor,
+          refunded_amount: Number(row.refunded_cents || 0) / minorFactor,
+          net_collected_amount:
+            (Number(row.paid_cents || 0) - Number(row.refunded_cents || 0)) / minorFactor,
+          balance: Number(row.balance_cents || 0) / minorFactor,
           created_at: row.created_at,
           delivery_mode:
             row.delivery_mode === 'private' || row.delivery_mode === 'external'
@@ -1238,18 +1354,26 @@ router.get(
         );
 
       const byCourier = [...courierMap.values()]
-        .map(({ courierName, ...rest }) => ({ courierName, ...finalizeBucket(rest) }))
+        .map(({ courierName, delivery_mode, ...rest }) => ({
+          courierName,
+          delivery_mode,
+          ...finalizeBucket(rest),
+        }))
         .sort(
           (a, b) =>
             b.count - a.count ||
             b.deliveryChargeTotal - a.deliveryChargeTotal ||
-            a.courierName.localeCompare(b.courierName),
+            a.courierName.localeCompare(b.courierName) ||
+            a.delivery_mode.localeCompare(b.delivery_mode),
         );
 
       res.json({
         deliverySummary: {
           startDate: effectiveStart,
           endDate: effectiveEnd,
+          deliveryModeFilter: modeFilterRaw || 'all',
+          completedOnly,
+          unassignedCourierCount,
           totals: finalizeBucket(totalAgg),
           byMode: {
             private: finalizeBucket(modeAgg.private),
@@ -1641,7 +1765,7 @@ router.get('/x-report', requirePermission('reports.view'), (req: Request, res: R
         .prepare(
           `SELECT business_date, counted_cash_cents FROM cash_closures
            WHERE business_date < ? AND scope = 'day'
-           ORDER BY business_date DESC LIMIT 1`,
+           ORDER BY business_date DESC, id DESC LIMIT 1`,
         )
         .get(shiftDate) as { business_date: string; counted_cash_cents: number } | undefined;
       const sessionBlockingSessions = openSessionsBlockingDayClose(db, shiftDate);
@@ -1717,17 +1841,62 @@ router.get('/x-report', requirePermission('reports.view'), (req: Request, res: R
       });
     }
 
+    const rawBusinessDayId = req.query.business_day_id;
+    let manualDay: BusinessDayRow | null = null;
+    if (rawBusinessDayId !== undefined && rawBusinessDayId !== '') {
+      const parsedDayId = Number(rawBusinessDayId);
+      if (!Number.isSafeInteger(parsedDayId) || parsedDayId <= 0) {
+        return res.status(400).json({ error: 'Invalid business_day_id' });
+      }
+      manualDay =
+        (db.prepare('SELECT * FROM business_days WHERE id = ?').get(parsedDayId) as
+          | BusinessDayRow
+          | undefined) ?? null;
+      if (!manualDay) {
+        return res.status(404).json({ error: 'Business day not found' });
+      }
+    }
+
     const today = reportToday();
-    const date = reportDate(req.query.date, today);
-    const [periodStart, periodEnd] = reportDayBounds(date);
+    const timezone = resolveRegionalSnapshot({
+      country: getSettingValue('country') ?? undefined,
+      currency: getSettingValue('currency') ?? undefined,
+      timezone: getSettingValue('timezone') ?? undefined,
+    }).timezone;
+    const startTime = tenantBusinessDayStartTime(db);
+    const date = manualDay
+      ? localDateInTimezone(parseDbTimestamp(manualDay.opened_at), timezone, startTime)
+      : reportDate(req.query.date, today);
+    const [periodStart, periodEnd] = manualDay
+      ? [manualDay.opened_at, manualDay.closed_at || now()]
+      : reportDayBounds(date);
 
-    const aggregates = computeDayAggregates(db, date);
+    const aggregates = manualDay
+      ? aggregateManualBusinessDay(db, manualDay, periodEnd)
+      : computeDayAggregates(db, date);
 
-    const closedRow = db
-      .prepare(
-        `SELECT z_number FROM cash_closures WHERE business_date = ? AND scope = 'day' LIMIT 1`,
-      )
-      .get(date) as { z_number: number } | undefined;
+    const closedRow = manualDay
+      ? (db
+          .prepare(
+            `SELECT z_number FROM cash_closures WHERE business_day_id = ? AND scope = 'day' LIMIT 1`,
+          )
+          .get(manualDay.id) as { z_number: number } | undefined)
+      : (db
+          .prepare(
+            `SELECT z_number FROM cash_closures WHERE business_date = ? AND scope = 'day' ORDER BY (business_day_id IS NULL) DESC, id DESC LIMIT 1`,
+          )
+          .get(date) as { z_number: number } | undefined);
+
+    const openManualDay = !manualDay
+      ? (db
+          .prepare(`SELECT opened_at FROM business_days WHERE status = 'open' ORDER BY id DESC LIMIT 1`)
+          .get() as { opened_at: string } | undefined)
+      : undefined;
+    const hasOpenManualDayOnDate = Boolean(
+      openManualDay &&
+        localDateInTimezone(parseDbTimestamp(openManualDay.opened_at), timezone, startTime) ===
+          date,
+    );
 
     // F3: most recent prior closed day for this business date, used by the
     // modal to prefill the opening float (server-side one-shot query; the
@@ -1736,7 +1905,7 @@ router.get('/x-report', requirePermission('reports.view'), (req: Request, res: R
       .prepare(
         `SELECT business_date, counted_cash_cents FROM cash_closures
          WHERE business_date < ? AND scope = 'day'
-         ORDER BY business_date DESC LIMIT 1`,
+         ORDER BY business_date DESC, id DESC LIMIT 1`,
       )
       .get(date) as { business_date: string; counted_cash_cents: number } | undefined;
 
@@ -1748,8 +1917,13 @@ router.get('/x-report', requirePermission('reports.view'), (req: Request, res: R
       opened_by_name: s.opened_by_name,
       opened_at: s.opened_at,
     }));
-    const dayShiftsReport = getDayShiftsReport(db, date);
-    const unpaidOrders = shiftUnpaidBillsInWindow(db, periodStart, periodEnd);
+    const dayShiftsReport = manualDay
+      ? getShiftsForBusinessDay(db, manualDay, periodEnd)
+      : getDayShiftsReport(db, date);
+    const unpaidOrders = manualDay
+      ? shiftUnpaidBillsInWindow(db, periodStart, periodEnd)
+      : unpaidBillsInDateRange(db, periodStart, periodEnd);
+    const unpaidCarryover = findUnpaidCarryoverSummary(db, periodStart);
 
     res.json({
       xReport: {
@@ -1774,9 +1948,13 @@ router.get('/x-report', requirePermission('reports.view'), (req: Request, res: R
           orderCount: row.orderCount,
         })),
         taxComponents: aggregates.taxComponents,
-        openingFloatCents:
-          aggregates.cashMovements.find((movement) => movement.movement_type === 'opening_float')
-            ?.amount_cents ?? null,
+        openingFloatCents: aggregates.cashMovements.some(
+          (movement) => movement.movement_type === 'opening_float',
+        )
+          ? aggregates.openingFloatCents
+          : manualDay && manualDay.opening_float_cents > 0
+            ? manualDay.opening_float_cents
+            : null,
         payInCents: aggregates.payInCents,
         payOutCents: aggregates.payOutCents,
         safeDropCents: aggregates.safeDropCents,
@@ -1792,8 +1970,8 @@ router.get('/x-report', requirePermission('reports.view'), (req: Request, res: R
         // this is genuinely null (never on transport error).
         priorClosedCashCents: priorRow?.counted_cash_cents ?? null,
         priorBusinessDate: priorRow?.business_date ?? null,
-        alreadyClosed: !!closedRow,
-        zNumber: closedRow?.z_number,
+        alreadyClosed: manualDay ? !!closedRow : !!closedRow && !hasOpenManualDayOnDate,
+        zNumber: hasOpenManualDayOnDate && !manualDay ? undefined : closedRow?.z_number,
         session: null,
         openShifts,
         blockingOpenShift: blockingSession
@@ -1806,6 +1984,7 @@ router.get('/x-report', requirePermission('reports.view'), (req: Request, res: R
         dayShifts: dayShiftsReport.shifts,
         dayShiftsSummary: dayShiftsReport.summary,
         unpaidOrders,
+        unpaidCarryover,
       },
     });
   } catch (error: any) {
@@ -1823,12 +2002,33 @@ router.get('/x-report', requirePermission('reports.view'), (req: Request, res: R
 // Same role gate as /x-report.
 router.get('/z-report', requirePermission('reports.view'), (req: Request, res: Response) => {
   try {
+    const db = getDatabase();
+    const rawBusinessDayId = req.query.business_day_id;
+    let manualDay: BusinessDayRow | null = null;
+    if (rawBusinessDayId !== undefined && rawBusinessDayId !== '') {
+      const parsedDayId = Number(rawBusinessDayId);
+      if (!Number.isSafeInteger(parsedDayId) || parsedDayId <= 0) {
+        return res.status(400).json({ error: 'Invalid business_day_id' });
+      }
+      manualDay =
+        (db.prepare('SELECT * FROM business_days WHERE id = ?').get(parsedDayId) as
+          | BusinessDayRow
+          | undefined) ?? null;
+      if (!manualDay) {
+        return res.status(404).json({ error: 'Business day not found' });
+      }
+    }
     const today = reportToday();
     const date = reportDate(req.query.date, today);
-    const db = getDatabase();
-    const row = db
-      .prepare(`SELECT * FROM cash_closures WHERE business_date = ? AND scope = 'day' LIMIT 1`)
-      .get(date) as any;
+    const row = manualDay
+      ? (db
+          .prepare(`SELECT * FROM cash_closures WHERE business_day_id = ? AND scope = 'day' LIMIT 1`)
+          .get(manualDay.id) as any)
+      : (db
+          .prepare(
+            `SELECT * FROM cash_closures WHERE business_date = ? AND scope = 'day' ORDER BY (business_day_id IS NULL) DESC, id DESC LIMIT 1`,
+          )
+          .get(date) as any);
     if (!row) {
       return res
         .status(404)
@@ -1839,7 +2039,16 @@ router.get('/z-report', requirePermission('reports.view'), (req: Request, res: R
     const userRow = db.prepare(`SELECT name FROM users WHERE id = ?`).get(row.closed_by) as
       | { name: string }
       | undefined;
-    const dayShiftsReport = getDayShiftsReport(db, date);
+    const matchedManualDay =
+      manualDay ??
+      (row.business_day_id != null
+        ? ((db.prepare('SELECT * FROM business_days WHERE id = ?').get(row.business_day_id) as
+            | BusinessDayRow
+            | undefined) ?? null)
+        : null);
+    const dayShiftsReport = matchedManualDay
+      ? getShiftsForBusinessDay(db, matchedManualDay, matchedManualDay.closed_at || row.period_end)
+      : getDayShiftsReport(db, row.business_date);
     res.json({
       zReport: {
         id: row.id,
@@ -1977,10 +2186,39 @@ router.get(
         };
         filename = `x-report-${shiftDate}-shift-${session.id}.${format}`;
       } else {
-        const date = reportDate(req.query.date, reportToday());
-        const [periodStart, periodEnd] = reportDayBounds(date);
-        const aggregates = computeDayAggregates(db, date);
-        const dayShiftsReport = getDayShiftsReport(db, date);
+        const rawBusinessDayId = req.query.business_day_id;
+        let manualDay: BusinessDayRow | null = null;
+        if (rawBusinessDayId !== undefined && rawBusinessDayId !== '') {
+          const parsedDayId = Number(rawBusinessDayId);
+          if (!Number.isSafeInteger(parsedDayId) || parsedDayId <= 0) {
+            return res.status(400).json({ error: 'Invalid business_day_id' });
+          }
+          manualDay =
+            (db.prepare('SELECT * FROM business_days WHERE id = ?').get(parsedDayId) as
+              | BusinessDayRow
+              | undefined) ?? null;
+          if (!manualDay) {
+            return res.status(404).json({ error: 'Business day not found' });
+          }
+        }
+        const timezone = resolveRegionalSnapshot({
+          country: getSettingValue('country') ?? undefined,
+          currency: getSettingValue('currency') ?? undefined,
+          timezone: getSettingValue('timezone') ?? undefined,
+        }).timezone;
+        const startTime = tenantBusinessDayStartTime(db);
+        const date = manualDay
+          ? localDateInTimezone(parseDbTimestamp(manualDay.opened_at), timezone, startTime)
+          : reportDate(req.query.date, reportToday());
+        const [periodStart, periodEnd] = manualDay
+          ? [manualDay.opened_at, manualDay.closed_at || now()]
+          : reportDayBounds(date);
+        const aggregates = manualDay
+          ? aggregateManualBusinessDay(db, manualDay, periodEnd)
+          : computeDayAggregates(db, date);
+        const dayShiftsReport = manualDay
+          ? getShiftsForBusinessDay(db, manualDay, periodEnd)
+          : getDayShiftsReport(db, date);
         report = {
           businessDate: date,
           periodStart,
@@ -2073,16 +2311,46 @@ router.get(
       if (!format) return res.status(400).json({ error: 'format must be xlsx, csv, or html' });
 
       const db = getDatabase();
-      const row = db
-        .prepare(`SELECT * FROM cash_closures WHERE business_date = ? AND scope = 'day' LIMIT 1`)
-        .get(date) as any;
+      const rawBusinessDayId = req.query.business_day_id;
+      let manualDay: BusinessDayRow | null = null;
+      if (rawBusinessDayId !== undefined && rawBusinessDayId !== '') {
+        const parsedDayId = Number(rawBusinessDayId);
+        if (!Number.isSafeInteger(parsedDayId) || parsedDayId <= 0) {
+          return res.status(400).json({ error: 'Invalid business_day_id' });
+        }
+        manualDay =
+          (db.prepare('SELECT * FROM business_days WHERE id = ?').get(parsedDayId) as
+            | BusinessDayRow
+            | undefined) ?? null;
+        if (!manualDay) {
+          return res.status(404).json({ error: 'Business day not found' });
+        }
+      }
+      const row = manualDay
+        ? (db
+            .prepare(`SELECT * FROM cash_closures WHERE business_day_id = ? AND scope = 'day' LIMIT 1`)
+            .get(manualDay.id) as any)
+        : (db
+            .prepare(
+              `SELECT * FROM cash_closures WHERE business_date = ? AND scope = 'day' ORDER BY (business_day_id IS NULL) DESC, id DESC LIMIT 1`,
+            )
+            .get(date) as any);
       if (!row) return res.status(404).json({ error: 'Day not closed' });
 
       const minorFactor = getCurrencyMinorUnitFactor(getTenantCurrency(db));
       const userRow = db.prepare('SELECT name FROM users WHERE id = ?').get(row.closed_by) as
         | { name: string }
         | undefined;
-      const dayShiftsReport = getDayShiftsReport(db, date);
+      const matchedManualDay =
+        manualDay ??
+        (row.business_day_id != null
+          ? ((db.prepare('SELECT * FROM business_days WHERE id = ?').get(row.business_day_id) as
+              | BusinessDayRow
+              | undefined) ?? null)
+          : null);
+      const dayShiftsReport = matchedManualDay
+        ? getShiftsForBusinessDay(db, matchedManualDay, matchedManualDay.closed_at || row.period_end)
+        : getDayShiftsReport(db, row.business_date);
       const report: ZReportExport = {
         businessDate: row.business_date,
         periodStart: row.period_start,
@@ -2505,6 +2773,105 @@ router.get(
         return res.status(400).json({ error: error.message });
       }
       console.error('[API] Customer sales export error:', error);
+      res.status(500).json({ error: 'Internal server error' });
+    }
+  },
+);
+
+router.post(
+  '/delivery-report/print',
+  requirePermission('reports.view'),
+  requirePermission('printing.execute'),
+  async (req: Request, res: Response) => {
+    try {
+      const db = getDatabase();
+      const body = req.body || {};
+      const rawMode =
+        typeof body.delivery_mode === 'string' ? body.delivery_mode.trim().toLowerCase() : '';
+      if (rawMode !== 'private' && rawMode !== 'external') {
+        return res.status(400).json({ error: "delivery_mode must be 'private' or 'external'" });
+      }
+      const deliveryMode: DeliveryReportMode = rawMode;
+
+      const hasDayId = body.business_day_id !== undefined && body.business_day_id !== null;
+      const hasClosureId = body.closure_id !== undefined && body.closure_id !== null;
+      const hasDate = body.date !== undefined && body.date !== null && body.date !== '';
+      const selectorCount = Number(hasDayId) + Number(hasClosureId) + Number(hasDate);
+      if (selectorCount !== 1) {
+        return res.status(400).json({
+          error: 'Provide exactly one of business_day_id, closure_id, or date',
+        });
+      }
+
+      let businessDayId: number | undefined;
+      let closureId: number | undefined;
+      let date: string | undefined;
+
+      if (hasDayId) {
+        const parsed = Number(body.business_day_id);
+        if (!Number.isInteger(parsed) || parsed <= 0) {
+          return res.status(400).json({ error: 'business_day_id must be a positive integer' });
+        }
+        businessDayId = parsed;
+      } else if (hasClosureId) {
+        const parsed = Number(body.closure_id);
+        if (!Number.isInteger(parsed) || parsed <= 0) {
+          return res.status(400).json({ error: 'closure_id must be a positive integer' });
+        }
+        closureId = parsed;
+      } else {
+        const parsedDate = reportDate(body.date, '');
+        if (!parsedDate) {
+          return res.status(400).json({ error: 'date must use YYYY-MM-DD format' });
+        }
+        date = parsedDate;
+      }
+
+      const completedOnly = body.completed_only === true;
+      const report = buildDeliveryReportData(db, {
+        deliveryMode,
+        businessDayId,
+        closureId,
+        date,
+        completedOnly,
+      });
+
+      const printer = db.prepare(`SELECT * FROM printers WHERE is_default = 1`).get() as any;
+      if (!printer) {
+        return res.status(409).json({ error: 'No default printer configured' });
+      }
+
+      const { printDeliveryReport } = require('../printers/thermal');
+      const result = await printDeliveryReport(report, getHttpRequestSignal(req), printer);
+      if (printer.connection_type === 'webusb' && result?.bytes) {
+        return res.json({
+          success: true,
+          webusb: true,
+          delivery_mode: deliveryMode,
+          orderCount: report.totals.orderCount,
+          bytes: Array.from(result.bytes),
+          warnings: result.warnings || [],
+        });
+      }
+      if (!result.ok) {
+        return res.status(502).json({
+          error: result.detail || 'Printer did not respond or print failed',
+          detail: result.detail,
+          warnings: result.warnings || [],
+        });
+      }
+      res.json({
+        success: true,
+        delivery_mode: deliveryMode,
+        orderCount: report.totals.orderCount,
+        warnings: result.warnings || [],
+      });
+    } catch (error: unknown) {
+      res.locals.postHogError = error;
+      if (error instanceof DeliveryReportError) {
+        return res.status(error.statusCode).json({ error: error.message });
+      }
+      console.error('[Reports] Delivery report print error:', error);
       res.status(500).json({ error: 'Internal server error' });
     }
   },

@@ -87,6 +87,7 @@ async function main() {
     '/api/reports': reportRoutes,
     '/api/printers': printerRoutes,
   });
+  require('./helpers/test-setup').seedOpenPos(db, ownerId);
   const { baseUrl, server } = await startServer(app);
 
   async function newPaidBill(productId: string, quantity = 1, headers = ownerAuth) {

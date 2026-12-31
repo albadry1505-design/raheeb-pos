@@ -2601,6 +2601,140 @@ async function main() {
       400,
       'MAX_CSV_BYTES bound still rejects oversized CSV even with leading BOM',
     );
+
+    // 6. Blank optional cells preserve existing values on active & inactive rows; literal "0" still zeroes stock; required+min=0+max=0 rejected
+    db.prepare(
+      `INSERT INTO addon_groups (id, name, is_required, min_selection, max_selection, is_active, sort_order, created_at, updated_at)
+       VALUES ('group-csv-preserve', 'Preserve Group', 1, 1, 3, 1, 0, ?, ?)`,
+    ).run(now(), now());
+    db.prepare(
+      `INSERT INTO addons (id, addon_group_id, name, price, track_inventory, stock_quantity, low_stock_threshold, is_active, sort_order, created_at, updated_at)
+       VALUES ('addon-csv-preserve-active', 'group-csv-preserve', 'Active Preserve', 5, 1, 40, 8, 1, 0, ?, ?)`,
+    ).run(now(), now());
+    db.prepare(
+      `INSERT INTO addons (id, addon_group_id, name, price, track_inventory, stock_quantity, low_stock_threshold, is_active, sort_order, created_at, updated_at)
+       VALUES ('addon-csv-preserve-inactive', 'group-csv-preserve', 'Inactive Preserve', 5, 1, 25, 4, 0, 1, ?, ?)`,
+    ).run(now(), now());
+
+    const preserveBlanks = await api(baseUrl, '/api/menu/csv/import/addons', {
+      method: 'POST',
+      body: {
+        csv: addonCsvWithHeader(
+          `${ADDON_HEADER},track_inventory,stock_quantity,low_stock_threshold`,
+          'Preserve Group,Active Preserve,6,,,,,,',
+          'Preserve Group,Inactive Preserve,7,,,,,,',
+        ),
+      },
+      headers: authHeader,
+    });
+    assertEqualOrThrow(preserveBlanks.status, 200, 'blank optional cells import returns 200');
+    assertEqualOrThrow(preserveBlanks.data.failed, 0, 'blank optional cells produce no errors');
+    const preservedGroup = db
+      .prepare('SELECT is_required, min_selection, max_selection FROM addon_groups WHERE id = ?')
+      .get('group-csv-preserve') as any;
+    assertEqualOrThrow(preservedGroup.is_required, 1, 'blank group_required preserves 1');
+    assertEqualOrThrow(preservedGroup.min_selection, 1, 'blank group_min_select preserves 1');
+    assertEqualOrThrow(preservedGroup.max_selection, 3, 'blank group_max_select preserves 3');
+    const preservedActive = db
+      .prepare('SELECT price, track_inventory, stock_quantity, low_stock_threshold FROM addons WHERE id = ?')
+      .get('addon-csv-preserve-active') as any;
+    assertEqualOrThrow(preservedActive.price, 6, 'active addon price updates');
+    assertEqualOrThrow(preservedActive.track_inventory, 1, 'blank track_inventory preserves 1 on active row');
+    assertEqualOrThrow(preservedActive.stock_quantity, 40, 'blank stock_quantity preserves 40 on active row');
+    assertEqualOrThrow(preservedActive.low_stock_threshold, 8, 'blank low_stock_threshold preserves 8 on active row');
+    const preservedInactive = db
+      .prepare('SELECT is_active, price, track_inventory, stock_quantity, low_stock_threshold FROM addons WHERE id = ?')
+      .get('addon-csv-preserve-inactive') as any;
+    assertEqualOrThrow(preservedInactive.is_active, 1, 'inactive row reactivates');
+    assertEqualOrThrow(preservedInactive.price, 7, 'inactive addon price updates on reactivation');
+    assertEqualOrThrow(preservedInactive.track_inventory, 1, 'blank track_inventory preserves 1 on reactivated row');
+    assertEqualOrThrow(preservedInactive.stock_quantity, 25, 'blank stock_quantity preserves 25 on reactivated row');
+    assertEqualOrThrow(preservedInactive.low_stock_threshold, 4, 'blank low_stock_threshold preserves 4 on reactivated row');
+
+    const zeroStock = await api(baseUrl, '/api/menu/csv/import/addons', {
+      method: 'POST',
+      body: {
+        csv: addonCsvWithHeader(
+          `${ADDON_HEADER},track_inventory,stock_quantity,low_stock_threshold`,
+          'Preserve Group,Active Preserve,6,,,,yes,0,0',
+        ),
+      },
+      headers: authHeader,
+    });
+    assertEqualOrThrow(zeroStock.status, 200, 'literal zero stock import succeeds');
+    const zeroedActive = db
+      .prepare('SELECT stock_quantity, low_stock_threshold FROM addons WHERE id = ?')
+      .get('addon-csv-preserve-active') as any;
+    assertEqualOrThrow(zeroedActive.stock_quantity, 0, 'literal "0" still zeroes stock_quantity');
+    assertEqualOrThrow(zeroedActive.low_stock_threshold, 0, 'literal "0" still zeroes low_stock_threshold');
+    const zeroAdj = db
+      .prepare(
+        `SELECT quantity_delta, reference_type FROM inventory_movements
+         WHERE addon_id = 'addon-csv-preserve-active' ORDER BY rowid DESC LIMIT 1`,
+      )
+      .get() as any;
+    assertEqualOrThrow(zeroAdj.quantity_delta, -40, 'zeroing stock writes -40 delta movement');
+    assertEqualOrThrow(zeroAdj.reference_type, 'manual_adjustment', 'zeroing stock records manual_adjustment');
+
+    const reqZeroMax = await api(baseUrl, '/api/menu/csv/import/addons', {
+      method: 'POST',
+      body: { csv: addonCsv('Req Zero Max Group,Only Option,2,yes,0,0') },
+      headers: authHeader,
+    });
+    assertEqualOrThrow(reqZeroMax.data.failed, 1, 'group_required=yes with min=0 max=0 is rejected');
+    assertEqualOrThrow(
+      db.prepare('SELECT id FROM addon_groups WHERE name = ?').get('Req Zero Max Group'),
+      undefined,
+      'rejected required group with max=0 is not created',
+    );
+
+    // 7. import/products update-by-ID preserves omitted optional columns; import/addons matches case-insensitively
+    db.prepare(
+      `INSERT INTO products (id, name, category_id, price, description, cost, tax_type, tax_rate,
+       cb_percent, tags, is_active, sku, sort_order, created_at, updated_at)
+       VALUES ('prod-omit-cols', 'Omit Original', 'cat-csv-248', 15, 'Keep desc', 6, 'none', 0, 5, '["hot"]', 0, 'SKU-KEEP', 0, ?, ?)`,
+    ).run(now(), now());
+    const omitColsRes = await api(baseUrl, '/api/menu/csv/import/products', {
+      method: 'POST',
+      body: { csv: 'id,name,price\nprod-omit-cols,Omit Renamed,18' },
+      headers: authHeader,
+    });
+    assertEqualOrThrow(omitColsRes.status, 200, 'minimal product update CSV returns 200');
+    assertEqualOrThrow(omitColsRes.data.failed, 0, 'minimal product update has no errors');
+    const keptProd = db
+      .prepare('SELECT name, category_id, price, description, cost, cb_percent, tags, is_active, sku FROM products WHERE id = ?')
+      .get('prod-omit-cols') as any;
+    assertEqualOrThrow(keptProd.name, 'Omit Renamed', 'provided name updated');
+    assertEqualOrThrow(keptProd.price, 18, 'provided price updated');
+    assertEqualOrThrow(keptProd.category_id, 'cat-csv-248', 'omitted category preserved');
+    assertEqualOrThrow(keptProd.description, 'Keep desc', 'omitted description preserved');
+    assertEqualOrThrow(keptProd.cost, 6, 'omitted cost preserved');
+    assertEqualOrThrow(keptProd.cb_percent, 5, 'omitted cb_percent preserved');
+    assertEqualOrThrow(keptProd.tags, '["hot"]', 'omitted tags preserved');
+    assertEqualOrThrow(keptProd.is_active, 0, 'omitted is_active preserved');
+    assertEqualOrThrow(keptProd.sku, 'SKU-KEEP', 'omitted sku preserved');
+
+    const caseMismatchRes = await api(baseUrl, '/api/menu/csv/import/addons', {
+      method: 'POST',
+      body: {
+        csv: addonCsv(
+          'Case Sizes,Small,1,no,0,2',
+          'case sizes,SMALL,2,no,0,2',
+        ),
+      },
+      headers: authHeader,
+    });
+    assertEqualOrThrow(caseMismatchRes.status, 200, 'case-insensitive addon import returns 200');
+    assertEqualOrThrow(caseMismatchRes.data.failed, 0, 'case-insensitive addon import has no errors');
+    const caseGroups = db
+      .prepare("SELECT id FROM addon_groups WHERE name = 'Case Sizes' COLLATE NOCASE")
+      .all() as any[];
+    assertEqualOrThrow(caseGroups.length, 1, 'mixed-case group names map to one group');
+    const caseAddons = db
+      .prepare('SELECT price FROM addons WHERE addon_group_id = ?')
+      .all(caseGroups[0].id) as Array<{ price: number }>;
+    assertEqualOrThrow(caseAddons.length, 1, 'mixed-case addon names map to one addon');
+    assertEqualOrThrow(caseAddons[0].price, 2, 'later mixed-case row updates existing addon price');
   } finally {
     server.close();
     closeDatabase();

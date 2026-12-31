@@ -362,7 +362,7 @@ export function checkIsLateRefund(
   db: Database,
   billId: string | number,
   nowMs: number = Date.now(),
-): { lateRefund: boolean; bill: RefundBillRecord } {
+): { lateRefund: boolean; bill: RefundBillRecord; releaseStatus: string | null } {
   const bill = db.prepare('SELECT * FROM bills WHERE id = ?').get(billId) as
     | RefundBillRecord
     | undefined;
@@ -373,13 +373,14 @@ export function checkIsLateRefund(
     | { created_at: string; release_status?: string | null; released_at?: string | null }
     | undefined;
   if (!order) throw httpError('Order not found', 404, 'order_unavailable');
+  const releaseStatus = order.release_status ?? null;
 
   const { refund_manager_enabled, refund_manager_window } = getRefundPolicySettings(db);
   if (!refund_manager_enabled) {
-    return { lateRefund: true, bill };
+    return { lateRefund: true, bill, releaseStatus };
   }
-  if (order.release_status && order.release_status !== 'released') {
-    return { lateRefund: false, bill };
+  if (releaseStatus && releaseStatus !== 'released') {
+    return { lateRefund: false, bill, releaseStatus };
   }
   const anchorTimestamp = order.released_at || order.created_at;
   const orderAnchorMs = parseDbTimestamp(anchorTimestamp).getTime();
@@ -389,7 +390,7 @@ export function checkIsLateRefund(
     refund_manager_window !== 'same_business_day' &&
     nowMs - orderAnchorMs > REFUND_MANAGER_WINDOW_MS[refund_manager_window]
   ) {
-    return { lateRefund: true, bill };
+    return { lateRefund: true, bill, releaseStatus };
   }
 
   const timezone = resolveRegionalSnapshot({
@@ -401,9 +402,9 @@ export function checkIsLateRefund(
   const orderBusinessDate = localDateInTimezone(new Date(orderAnchorMs), timezone, startTime);
   const [, businessDayEnd] = dayBoundsInTimezone(orderBusinessDate, timezone, startTime);
   if (nowMs >= parseDbTimestamp(businessDayEnd).getTime()) {
-    return { lateRefund: true, bill };
+    return { lateRefund: true, bill, releaseStatus };
   }
-  return { lateRefund: false, bill };
+  return { lateRefund: false, bill, releaseStatus };
 }
 
 /** Validates refund preconditions before PIN verification and write transaction. */
@@ -421,7 +422,7 @@ export function validateRefundPreconditions(
   const method = resolveCanonicalRefundMethod(db, req.method);
   requireOpenSessionForCashTender(db, [{ method }], req.createdByUserId);
 
-  const { lateRefund, bill } = checkIsLateRefund(db, req.billId, nowMs);
+  const { lateRefund, bill, releaseStatus } = checkIsLateRefund(db, req.billId, nowMs);
 
   const currency = getTenantCurrency(db);
   const minorFactor = getCurrencyMinorUnitFactor(currency);
@@ -429,6 +430,13 @@ export function validateRefundPreconditions(
   let amountCents = req.amountCents;
   let item: RefundOrderItemRecord | null = null;
   if (req.orderItemId != null) {
+    if (releaseStatus && releaseStatus !== 'released') {
+      throw httpError(
+        'Single-item refunds are not available before the order is released; refund an amount or cancel after a full refund instead',
+        409,
+        'unreleased_order_item_refund_blocked',
+      );
+    }
     item =
       (db.prepare('SELECT * FROM order_items WHERE id = ?').get(req.orderItemId) as
         | RefundOrderItemRecord
@@ -622,8 +630,8 @@ export function createRefund(db: Database, req: RefundRequest): RefundResult {
       INSERT INTO order_items (
         order_id, product_id, product_name, product_sku, unit_price, quantity,
         subtotal, tax_amount, tax_breakdown, tax_snapshot, tax_type, discount_amount, total,
-        variant_selection, modifier_selection, ingredient_cost, ingredient_cost_known, status, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'void_adjustment', ?, ?)
+        variant_selection, modifier_selection, ingredient_cost, ingredient_cost_known, requires_kitchen, status, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'void_adjustment', ?, ?)
     `)
       .run(
         item.order_id,

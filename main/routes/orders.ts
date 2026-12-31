@@ -34,6 +34,7 @@ import { asyncHandler } from '../middleware/async-handler';
 import {
   calculateDocumentTaxes,
   calculateItemTax,
+  lineSubtotal,
   combineItemAndChargeTaxes,
   getActiveCountryPack,
   getConfiguredChargeTaxCategories,
@@ -101,6 +102,7 @@ import {
   validateProductQuantity,
   resolveDeliveryMode,
   validateDeliveryCustomerName,
+  validateDeliveryCustomerPhone,
   validateDeliveryCourierName,
   validateDeliveryAddress,
   validateDeliveryNote,
@@ -130,6 +132,7 @@ import { isKitchenItem, isTerminalItemStatus } from '../../shared/order-item-sta
 import { parseCategoryIds } from './auth';
 import { getCurrencyFractionDigits, getCurrencyMinorUnitFactor } from '../countries';
 import {
+  EARNED_LOYALTY_CREDIT_FILTER,
   checkKitchenDeliveryStatus,
   completeExactBalanceSettlement,
   createOrSyncBillForOrder,
@@ -788,11 +791,14 @@ router.get(
       if (view === 'unpaid') {
         wheres.push("orders.status != 'cancelled'");
         wheres.push(`(
-          NOT EXISTS (SELECT 1 FROM bills AS existing_bill WHERE existing_bill.order_id = orders.id)
+          (
+            NOT EXISTS (SELECT 1 FROM bills AS existing_bill WHERE existing_bill.order_id = orders.id)
+            AND COALESCE(orders.total, 0) > 0
+          )
           OR EXISTS (
             SELECT 1 FROM bills AS payable_bill
             WHERE payable_bill.order_id = orders.id
-              AND COALESCE(payable_bill.payment_status, 'unpaid') IN ('unpaid', 'partial')
+              AND COALESCE(payable_bill.payment_status, 'unpaid') IN ('unpaid', 'partial', 'partially_paid', 'partially_refunded')
               AND payable_bill.balance > 0
           )
         )`);
@@ -842,9 +848,19 @@ router.get(
           customerSearch.push('orders_search_digits_contains(search_customer.phone_digits, ?)');
           customerSearch.push('orders_search_digits_contains(search_customer.phone, ?)');
         }
+        const udfParams: unknown[] = [search, search, search];
+        let deliveryPhoneClause = 'OR orders_search_contains(orders.delivery_customer_phone, ?)';
+        if (isPhoneSearch) {
+          deliveryPhoneClause += ' OR orders_search_digits_contains(orders.delivery_customer_phone, ?)';
+          udfParams.push(phoneDigits);
+        }
+        udfParams.push(search, search, search);
+        if (isPhoneSearch) udfParams.push(phoneDigits, phoneDigits);
+
         const udfClause = `(
         orders_search_contains(orders.order_number, ?)
         OR orders_search_contains(orders.delivery_customer_name, ?)
+        ${deliveryPhoneClause}
         OR orders_search_contains(orders.delivery_courier_name, ?)
         OR orders_search_contains(orders.delivery_zone_name, ?)
         OR EXISTS (
@@ -871,6 +887,8 @@ router.get(
             candidateClause = `(
               orders.id IN (SELECT rowid FROM orders_search_fts WHERE orders_search_fts MATCH ?)
               OR orders_search_contains(orders.delivery_customer_name, ?)
+              OR orders_search_contains(orders.delivery_customer_phone, ?)
+              OR orders_search_digits_contains(orders.delivery_customer_phone, ?)
               OR orders_search_contains(orders.delivery_courier_name, ?)
               OR orders_search_contains(orders.delivery_zone_name, ?)
               OR orders.customer_id IN (
@@ -880,11 +898,22 @@ router.get(
                    OR orders_search_contains(name, ?)
               )
             )`;
-            candidateParams.push(ftsSearch, search, search, search, phoneDigits, phoneDigits, search);
+            candidateParams.push(
+              ftsSearch,
+              search,
+              search,
+              phoneDigits,
+              search,
+              search,
+              phoneDigits,
+              phoneDigits,
+              search,
+            );
           } else {
             candidateClause = `(
               orders.id IN (SELECT rowid FROM orders_search_fts WHERE orders_search_fts MATCH ?)
               OR orders_search_contains(orders.delivery_customer_name, ?)
+              OR orders_search_contains(orders.delivery_customer_phone, ?)
               OR orders_search_contains(orders.delivery_courier_name, ?)
               OR orders_search_contains(orders.delivery_zone_name, ?)
               OR orders.customer_id IN (
@@ -893,16 +922,14 @@ router.get(
                 )
               )
             )`;
-            candidateParams.push(ftsSearch, search, search, search, ftsSearch);
+            candidateParams.push(ftsSearch, search, search, search, search, ftsSearch);
           }
 
           wheres.push(`(${candidateClause} AND ${udfClause})`);
-          params.push(...candidateParams, search, search, search, search, search);
-          if (isPhoneSearch) params.push(phoneDigits, phoneDigits);
+          params.push(...candidateParams, ...udfParams);
         } else {
           wheres.push(udfClause);
-          params.push(search, search, search, search, search);
-          if (isPhoneSearch) params.push(phoneDigits, phoneDigits);
+          params.push(...udfParams);
         }
       }
       // Filter by store-local business date, manual business day, or legacy UTC day/range.
@@ -1195,6 +1222,7 @@ interface OrderItemInput {
         inventory_deducted_quantity?: number;
       }[]
     | null;
+  requires_kitchen?: number | null;
 }
 
 function insertOrderItems(
@@ -1302,7 +1330,7 @@ function insertOrderItems(
       );
     }
 
-    let itemSubtotal = unitPrice * quantity;
+    const pricedAddons: { price: number; quantity: number }[] = [];
     if (item.addons && Array.isArray(item.addons)) {
       for (const addon of item.addons) {
         if (!addon) continue;
@@ -1321,10 +1349,10 @@ function insertOrderItems(
           }
         }
         const addonQty = addon.quantity || 1;
-        itemSubtotal += (addon.price || 0) * addonQty * quantity;
+        pricedAddons.push({ price: addon.price || 0, quantity: addonQty });
       }
     }
-    itemSubtotal = Math.max(0, itemSubtotal - itemDiscount);
+    const itemSubtotal = lineSubtotal(unitPrice, quantity, pricedAddons, itemDiscount).toNumber();
 
     const itemDecimals = getCurrencyFractionDigits(tenantInfo.currency || getTenantCurrency());
     const taxResult = calculateItemTax(tenantInfo, product, itemSubtotal, customer, undefined, quantity);
@@ -1344,6 +1372,10 @@ function insertOrderItems(
         : buildRecipeSnapshot(db, product.id, quantity, variant?.recipe_multiplier ?? 1);
     const { ingredientCost, ingredientCostKnown } =
       extractOrderItemCostFromSnapshot(recipeSnapshot);
+    const lineRequiresKitchen =
+      item.requires_kitchen !== undefined && item.requires_kitchen !== null
+        ? Number(item.requires_kitchen) !== 0
+        : productRequiresKitchen(product);
     const insertItemResult = insertItem.run(
       orderId,
       product.id,
@@ -1372,10 +1404,10 @@ function insertOrderItems(
       recipeSnapshot ? JSON.stringify(recipeSnapshot) : null,
       ingredientCost,
       ingredientCostKnown,
-      productRequiresKitchen(product) ? initialStatus : 'served',
+      lineRequiresKitchen ? initialStatus : 'served',
       itemCreatedAt,
       itemCreatedAt,
-      productRequiresKitchen(product) ? 1 : 0,
+      lineRequiresKitchen ? 1 : 0,
     );
     insertOrderItemAddons(db, insertItemResult.lastInsertRowid, item.addons, itemCreatedAt);
     insertedItemIds.push(insertItemResult.lastInsertRowid);
@@ -1507,6 +1539,7 @@ interface OrderItemRow {
   inventory_product_id: string | null;
   inventory_variant_id: string | null;
   recipe_snapshot: string | null;
+  requires_kitchen?: number | null;
   updated_at: string;
 }
 
@@ -1611,7 +1644,7 @@ function batchHydrateOrders(db: ReturnType<typeof getDatabase>, orders: any[]) {
     const ph = billIds.map(() => '?').join(',');
     const rows = db
       .prepare(
-        `SELECT bill_id, type, COALESCE(SUM(amount),0) as total FROM loyalty_ledger WHERE bill_id IN (${ph}) AND type IN ('credit', 'debit') GROUP BY bill_id, type`,
+        `SELECT bill_id, type, COALESCE(SUM(amount),0) as total FROM loyalty_ledger WHERE bill_id IN (${ph}) AND ((${EARNED_LOYALTY_CREDIT_FILTER}) OR type = 'debit') GROUP BY bill_id, type`,
       )
       .all(...billIds) as { bill_id: number; type: 'credit' | 'debit'; total: number }[];
     for (const r of rows) {
@@ -1838,17 +1871,20 @@ router.get(
       const countRow = db
         .prepare(
           `SELECT
+             COUNT(*) AS total_count,
              COUNT(CASE WHEN o.checkout_stage = 'awaiting_payment' THEN 1 END) AS awaiting_count,
              COUNT(CASE WHEN o.release_status = 'blocked' AND o.dispatch_policy = 'on_payment' THEN 1 END) AS blocked_count
            FROM orders o
            WHERE (o.checkout_stage = 'awaiting_payment' OR (o.release_status = 'blocked' AND o.dispatch_policy = 'on_payment'))
              AND o.status NOT IN ('cancelled', 'completed')`,
         )
-        .get() as { awaiting_count: number; blocked_count: number } | undefined;
+        .get() as
+        | { total_count: number; awaiting_count: number; blocked_count: number }
+        | undefined;
 
       const awaiting_count = countRow?.awaiting_count ?? 0;
       const blocked_count = countRow?.blocked_count ?? 0;
-      const total_count = awaiting_count + blocked_count;
+      const total_count = countRow?.total_count ?? 0;
 
       let sql = `
         SELECT
@@ -1879,7 +1915,7 @@ router.get(
         LEFT JOIN tables t ON t.id = o.table_id
         LEFT JOIN customers c ON c.id = o.customer_id
         LEFT JOIN bills b ON b.id = COALESCE(
-          (SELECT id FROM bills WHERE order_id = o.id AND payment_status NOT IN ('paid', 'refunded') ORDER BY id ASC LIMIT 1),
+          (SELECT id FROM bills WHERE order_id = o.id AND COALESCE(payment_status, 'unpaid') IN ('unpaid', 'partial', 'partially_paid') ORDER BY id ASC LIMIT 1),
           (SELECT id FROM bills WHERE order_id = o.id ORDER BY id ASC LIMIT 1)
         )
         WHERE (o.checkout_stage = 'awaiting_payment' OR (o.release_status = 'blocked' AND o.dispatch_policy = 'on_payment'))
@@ -2000,17 +2036,19 @@ router.get(
           .all(orderRow.id) as any[]
       ).map(parseRowJson);
 
-      const payableBill = bills.find(
-        (b: any) => b.payment_status !== 'paid' && Number(b.balance || 0) > 0,
-      );
-      const primaryBill = payableBill || bills[0] || null;
-
-      const allBillsSettled =
-        bills.length > 0 &&
-        bills.every((b: any) => b.payment_status === 'paid' && Number(b.balance || 0) <= 0);
-      if (allBillsSettled) {
+      const isPayableBill = (b: any) =>
+        ['unpaid', 'partial', 'partially_paid', 'partially_refunded'].includes(
+          String(b?.payment_status ?? 'unpaid'),
+        ) &&
+        (Number(b?.balance || 0) > 0 ||
+          (String(b?.payment_status ?? 'unpaid') === 'unpaid' &&
+            Number(b?.total || 0) === 0 &&
+            Number(b?.paid_amount || 0) === 0));
+      const payableBill = bills.find(isPayableBill);
+      if (bills.length > 0 && !payableBill) {
         return res.status(404).json({ error: 'Ticket not found or already paid' });
       }
+      const primaryBill = payableBill || bills[0] || null;
 
       res.json({
         order: hydrated,
@@ -2073,6 +2111,7 @@ router.post(
         external_order_id,
         delivery_mode,
         delivery_customer_name,
+        delivery_customer_phone,
         delivery_courier_name,
         delivery_address,
         delivery_zone_id,
@@ -2083,6 +2122,7 @@ router.post(
         opted_in_charge_ids,
         dispatch_policy,
         checkout_stage,
+        pay_on_delivery,
       } = body;
       // Carries optional service charge without automatic calculation policy.
       const idempotencyKey = orderIdempotencyKey(req);
@@ -2155,6 +2195,44 @@ router.post(
               req,
               'Multi-counter payment flow is only supported for takeaway and dine-in orders',
               'dispatch_policy_unsupported',
+            ),
+          );
+      }
+      if (
+        pay_on_delivery !== undefined &&
+        pay_on_delivery !== null &&
+        typeof pay_on_delivery !== 'boolean'
+      ) {
+        return res
+          .status(400)
+          .json(
+            orderRefusal(
+              req,
+              'pay_on_delivery must be a boolean',
+              'invalid_pay_on_delivery',
+            ),
+          );
+      }
+      const payOnDelivery = pay_on_delivery === true;
+      if (payOnDelivery && type !== 'delivery') {
+        return res
+          .status(400)
+          .json(
+            orderRefusal(
+              req,
+              'pay_on_delivery is only supported for delivery orders',
+              'invalid_pay_on_delivery',
+            ),
+          );
+      }
+      if (payOnDelivery && isOnPayment) {
+        return res
+          .status(400)
+          .json(
+            orderRefusal(
+              req,
+              'pay_on_delivery cannot be combined with dispatch_policy on_payment',
+              'invalid_pay_on_delivery',
             ),
           );
       }
@@ -2267,6 +2345,21 @@ router.post(
               req,
               'delivery_customer_name must be a string',
               'invalid_delivery_customer_name',
+            ),
+          );
+      }
+      if (
+        delivery_customer_phone !== undefined &&
+        delivery_customer_phone !== null &&
+        typeof delivery_customer_phone !== 'string'
+      ) {
+        return res
+          .status(400)
+          .json(
+            orderRefusal(
+              req,
+              'delivery_customer_phone must be a string',
+              'invalid_delivery_customer_phone',
             ),
           );
       }
@@ -2384,18 +2477,41 @@ router.post(
       // validated the same way order notes are, at this boundary.
       let deliveryMode: 'private' | 'external' | null = null;
       let deliveryCustomerName: string | null = null;
+      let deliveryCustomerPhone: string | null = null;
       let deliveryCourierName: string | null = null;
       let deliveryZoneId: string | null = null;
       let deliveryZoneName: string | null = null;
       if (isDelivery) {
+        const needsLinkedCustomer =
+          (delivery_customer_name === undefined || delivery_customer_phone === undefined) &&
+          Boolean(customer_id);
+        const linkedCustomer = needsLinkedCustomer
+          ? (db
+              .prepare('SELECT name, phone, country_code FROM customers WHERE id = ?')
+              .get(customer_id) as
+              | { name?: string | null; phone?: string | null; country_code?: string | null }
+              | undefined)
+          : undefined;
         if (typeof delivery_customer_name === 'string') {
           deliveryCustomerName = delivery_customer_name.trim() || null;
-        } else if (delivery_customer_name === undefined && customer_id) {
-          const linkedCustomer = db
-            .prepare('SELECT name FROM customers WHERE id = ?')
-            .get(customer_id) as { name?: string | null } | undefined;
+        } else if (delivery_customer_name === undefined && linkedCustomer) {
           deliveryCustomerName =
-            typeof linkedCustomer?.name === 'string' ? linkedCustomer.name.trim() || null : null;
+            typeof linkedCustomer.name === 'string' ? linkedCustomer.name.trim() || null : null;
+        }
+        if (typeof delivery_customer_phone === 'string') {
+          deliveryCustomerPhone = delivery_customer_phone.trim() || null;
+        } else if (delivery_customer_phone === undefined && linkedCustomer) {
+          const rawPhone =
+            typeof linkedCustomer.phone === 'string' ? linkedCustomer.phone.trim() : '';
+          const countryCode =
+            typeof linkedCustomer.country_code === 'string'
+              ? linkedCustomer.country_code.trim()
+              : '';
+          deliveryCustomerPhone = rawPhone
+            ? countryCode && !rawPhone.startsWith(countryCode)
+              ? `${countryCode} ${rawPhone}`
+              : rawPhone
+            : null;
         }
         if (typeof delivery_courier_name === 'string') {
           deliveryCourierName = delivery_courier_name.trim() || null;
@@ -2425,6 +2541,7 @@ router.post(
           deliveryMode = resolveDeliveryMode(delivery_mode);
         }
         validateDeliveryCustomerName(db, deliveryCustomerName, { required: isDelivery });
+        validateDeliveryCustomerPhone(db, deliveryCustomerPhone, { required: isDelivery });
         validateDeliveryCourierName(db, deliveryCourierName, {
           required: isDelivery && deliveryMode === 'external',
         });
@@ -2595,13 +2712,13 @@ router.post(
 
         const orderResult = db
           .prepare(`
-        INSERT INTO orders (order_number, table_id, customer_id, user_id, type, delivery_mode, delivery_customer_name, delivery_courier_name, delivery_address, delivery_zone_id, delivery_zone_name, expected_payment_method, expected_payment_method_id, delivery_note, guest_count, special_instructions,
+        INSERT INTO orders (order_number, table_id, customer_id, user_id, type, delivery_mode, delivery_customer_name, delivery_customer_phone, delivery_courier_name, delivery_address, delivery_zone_id, delivery_zone_name, expected_payment_method, expected_payment_method_id, delivery_note, guest_count, special_instructions,
           packaging_charge, delivery_charge, packaging_tax_category_id, delivery_tax_category_id,
           service_charge, service_charge_tax_category_id, online_platform, external_order_id,
           scheduled_for, release_status, released_at, release_blocked_reason,
           checkout_stage, dispatch_policy,
           status, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, 'pending', ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, 'pending', ?, ?)
       `)
           .run(
             orderNumber,
@@ -2611,6 +2728,7 @@ router.post(
             type,
             deliveryMode,
             deliveryCustomerName,
+            deliveryCustomerPhone,
             deliveryCourierName,
             deliveryAddress,
             deliveryZoneId,
@@ -2638,7 +2756,7 @@ router.post(
 
         const orderId = orderResult.lastInsertRowid;
 
-        let subtotal = 0;
+        let subtotal = new Decimal(0);
         let totalTax = 0;
         let exclusiveTax = 0;
         const allTaxBreakdowns: any[] = [];
@@ -2723,7 +2841,7 @@ router.post(
             );
           }
 
-          let itemSubtotal = unitPrice * quantity;
+          const pricedAddons: { price: number; quantity: number }[] = [];
           if (item.addons && Array.isArray(item.addons)) {
             for (const addon of item.addons) {
               if (!addon) continue;
@@ -2742,10 +2860,10 @@ router.post(
                 }
               }
               const addonQty = addon.quantity || 1;
-              itemSubtotal += (addon.price || 0) * addonQty * quantity;
+              pricedAddons.push({ price: addon.price || 0, quantity: addonQty });
             }
           }
-          itemSubtotal = Math.max(0, itemSubtotal - itemDiscount);
+          const itemSubtotal = lineSubtotal(unitPrice, quantity, pricedAddons, itemDiscount).toNumber();
 
           const itemId = String(item.id || item.product_id || idx + 1);
           validatedItems.push({
@@ -2762,7 +2880,7 @@ router.post(
           });
         }
 
-        const itemsSubtotal = validatedItems.reduce((acc, v) => acc + v.itemSubtotal, 0);
+        const itemsSubtotal = validatedItems.reduce((acc, v) => acc.plus(v.itemSubtotal), new Decimal(0)).toNumber();
 
         const currency = getTenantCurrency();
         const decimals = getCurrencyFractionDigits(currency);
@@ -2834,7 +2952,7 @@ router.post(
             .plus(taxResult.tax_type === 'inclusive' ? 0 : taxResult.tax_amount)
             .toDecimalPlaces(decimals, Decimal.ROUND_HALF_UP)
             .toNumber();
-          subtotal += itemSubtotal;
+          subtotal = subtotal.plus(itemSubtotal);
 
           const itemCreatedAt = now();
           const recipeSnapshot = shouldDeferRelease
@@ -2950,7 +3068,7 @@ router.post(
         UPDATE orders SET subtotal = ?, tax_amount = ?, tax_breakdown = ?, tax_snapshot = ?, total = ?,
           service_charge = ?, packaging_charge = ?, charges_breakdown = ?, round_off = ?, updated_at = ? WHERE id = ?
       `).run(
-          subtotal,
+          subtotal.toNumber(),
           taxRollup.taxAmount,
           JSON.stringify(taxRollup.breakdowns),
           taxRollup.snapshotJson,
@@ -2991,6 +3109,23 @@ router.post(
             details: {
               dispatch_policy: 'on_payment',
               checkout_stage: 'awaiting_payment',
+            },
+          });
+        }
+
+        const isDeferredDelivery =
+          isDelivery && !isOnPayment && (payOnDelivery || !isOrderPrepaid(db, 'delivery'));
+        if (isDeferredDelivery) {
+          createOrSyncBillForOrder(db, Number(orderId));
+          recordOrderAudit(db, {
+            orderId: Number(orderId),
+            actorUserId: authenticatedUserId,
+            action: 'order_deferred_delivery_payment',
+            details: {
+              delivery_mode: deliveryMode,
+              delivery_courier_name: deliveryCourierName,
+              expected_payment_method: expectedPaymentMethod,
+              pay_on_delivery: payOnDelivery,
             },
           });
         }
@@ -3697,7 +3832,7 @@ function evaluateOrderStatusPaymentBlock(
       : 0;
     const isSettled =
       !isPayable ||
-      (paymentStatus === 'paid' && unpaidBalanceMinor === 0 && recordedPaidMinor >= totalMinor);
+      (['paid', 'partially_refunded'].includes(paymentStatus) && unpaidBalanceMinor === 0 && recordedPaidMinor >= totalMinor);
     return {
       id: b.id,
       paymentStatus,
@@ -4532,6 +4667,7 @@ router.patch(
             .all(req.params.id) as Array<{
             id: number;
             product_id: string | null;
+            quantity: number;
             subtotal: number | null;
             status: string | null;
             tax_snapshot: string | null;
@@ -4616,6 +4752,7 @@ router.patch(
                 itemSubtotal,
                 customer,
                 itemPack,
+                item.quantity,
               );
               if (
                 taxResult.tax_snapshot &&
@@ -4787,6 +4924,7 @@ router.patch(
             statusCode: 400,
           });
         }
+        assertScheduledOrderUnpaidForEdit(db, req.params.id as string, order);
         const bills = db
           .prepare('SELECT * FROM bills WHERE order_id = ? ORDER BY id')
           .all(req.params.id) as Array<{
@@ -4948,7 +5086,9 @@ router.patch(
         error: error.statusCode ? error.message : 'Internal server error',
         ...(error.diagnosticCode
           ? { code: error.diagnosticCode, display_code: error.diagnosticCode }
-          : {}),
+          : error.code
+            ? { code: error.code }
+            : {}),
       });
     }
   },
@@ -4992,6 +5132,24 @@ const handleOrderDiscount = asyncHandler(async (req: Request, res: Response) => 
             'not_applied',
             'Discounts cannot be changed after a check has been split',
             'split_check',
+          ),
+        );
+    }
+
+    if (
+      db
+        .prepare("SELECT 1 FROM bills WHERE order_id = ? AND payment_status = 'paid' LIMIT 1")
+        .get(req.params.id)
+    ) {
+      return res
+        .status(409)
+        .json(
+          structuredOperationFailure(
+            req,
+            'fc.backend.order.discount.validation',
+            'not_applied',
+            'Cannot apply discount to a paid order',
+            'paid',
           ),
         );
     }
@@ -5357,6 +5515,15 @@ const handleOrderDiscount = asyncHandler(async (req: Request, res: Response) => 
           diagnosticCode: 'split_check',
         });
       }
+      const paidBill = db
+        .prepare("SELECT 1 FROM bills WHERE order_id = ? AND payment_status = 'paid' LIMIT 1")
+        .get(req.params.id);
+      if (paidBill) {
+        throw Object.assign(new Error('Cannot apply discount to a paid order'), {
+          statusCode: 409,
+          diagnosticCode: 'paid',
+        });
+      }
       const refundedBill = db
         .prepare(
           `SELECT 1 FROM bills WHERE order_id = ? AND payment_status IN ('refunded', 'partially_refunded') LIMIT 1`,
@@ -5623,6 +5790,14 @@ const handleItemDiscount = asyncHandler(async (req: Request, res: Response) => {
         .json({ error: 'Discounts cannot be changed after a check has been split' });
     }
 
+    const paidBill = db
+      .prepare("SELECT 1 FROM bills WHERE order_id = ? AND payment_status = 'paid' LIMIT 1")
+      .get(req.params.id);
+    if (paidBill) {
+      return res
+        .status(409)
+        .json({ error: 'Cannot apply discount to a paid order', code: 'paid', display_code: 'paid' });
+    }
     const refundedBill = db
       .prepare(
         `SELECT 1 FROM bills WHERE order_id = ? AND payment_status IN ('refunded', 'partially_refunded') LIMIT 1`,
@@ -5631,6 +5806,24 @@ const handleItemDiscount = asyncHandler(async (req: Request, res: Response) => {
     if (refundedBill) {
       return res.status(409).json({ error: 'Cannot apply discount to a refunded bill' });
     }
+    if (
+      db
+        .prepare("SELECT 1 FROM bills WHERE order_id = ? AND payment_status = 'paid' LIMIT 1")
+        .get(req.params.id)
+    ) {
+      return res
+        .status(409)
+        .json(
+          structuredOperationFailure(
+            req,
+            'fc.backend.order.discount.validation',
+            'not_applied',
+            'Cannot apply discount to a paid order',
+            'paid',
+          ),
+        );
+    }
+
     // Cannot apply discount to completed or cancelled orders
     if (['completed', 'cancelled'].includes(order.status)) {
       return res
@@ -5856,6 +6049,16 @@ const handleItemDiscount = asyncHandler(async (req: Request, res: Response) => {
         });
       }
 
+      const paidBill = db
+        .prepare("SELECT 1 FROM bills WHERE order_id = ? AND payment_status = 'paid' LIMIT 1")
+        .get(req.params.id);
+      if (paidBill) {
+        throw Object.assign(new Error('Cannot apply discount to a paid order'), {
+          statusCode: 409,
+          diagnosticCode: 'paid',
+        });
+      }
+
       const refundedBill = db
         .prepare(
           `SELECT 1 FROM bills WHERE order_id = ? AND payment_status IN ('refunded', 'partially_refunded') LIMIT 1`,
@@ -5884,11 +6087,7 @@ const handleItemDiscount = asyncHandler(async (req: Request, res: Response) => {
       const addonRows = db
         .prepare('SELECT price, quantity FROM order_item_addons WHERE order_item_id = ?')
         .all(currentItem.id) as { price: number; quantity?: number }[];
-      const addonTotal = addonRows.reduce(
-        (sum, addon) => sum + (addon.price || 0) * (addon.quantity || 1) * currentItem.quantity,
-        0,
-      );
-      const freshItemBaseTotal = currentItem.unit_price * currentItem.quantity + addonTotal;
+      const freshItemBaseTotal = lineSubtotal(currentItem.unit_price, currentItem.quantity, addonRows);
 
       let discountAmount = 0;
       if (discount_type === 'percentage') {
@@ -5934,14 +6133,17 @@ const handleItemDiscount = asyncHandler(async (req: Request, res: Response) => {
         currency: getTenantCurrency(),
         taxes_enabled: settingsMap.taxes_enabled === 'true',
       };
-      const taxResult = calculateItemTax(tenantInfo, product, newSubtotal, customer);
+      const taxResult = calculateItemTax(tenantInfo, product, newSubtotal, customer, undefined, currentItem.quantity);
       const newTaxAmount = taxResult.tax_amount;
       const newTaxBreakdown = taxResult.tax_breakdown;
       const newTaxSnapshotJson = taxResult.tax_snapshot
         ? JSON.stringify(taxResult.tax_snapshot)
         : null;
 
-      const newTotal = newSubtotal + (taxResult.tax_type === 'inclusive' ? 0 : newTaxAmount);
+      const newTotal = new Decimal(newSubtotal)
+        .plus(taxResult.tax_type === 'inclusive' ? 0 : newTaxAmount)
+        .toDecimalPlaces(decimals, Decimal.ROUND_HALF_UP)
+        .toNumber();
 
       // Update item with recalculated tax
       db.prepare(`
@@ -6222,11 +6424,7 @@ const handleItemPriceOverride = asyncHandler(async (req: Request, res: Response)
       const addonRows = db
         .prepare('SELECT price, quantity FROM order_item_addons WHERE order_item_id = ?')
         .all(currentItem.id) as { price: number; quantity?: number }[];
-      const addonTotal = addonRows.reduce(
-        (sum, addon) => sum + (addon.price || 0) * (addon.quantity || 1) * currentItem.quantity,
-        0,
-      );
-      const baseTotal = override.price * currentItem.quantity + addonTotal;
+      const baseTotal = lineSubtotal(override.price, currentItem.quantity, addonRows);
       // An existing item discount stays, capped so the line never goes negative.
       const itemDiscount = Decimal.min(Number(currentItem.discount_amount || 0), baseTotal)
         .toDecimalPlaces(decimals, Decimal.ROUND_HALF_UP)
@@ -6256,9 +6454,11 @@ const handleItemPriceOverride = asyncHandler(async (req: Request, res: Response)
         currency,
         taxes_enabled: settingsMap.taxes_enabled === 'true',
       };
-      const taxResult = calculateItemTax(tenantInfo, product, newSubtotal, customer);
-      const newTotal =
-        newSubtotal + (taxResult.tax_type === 'inclusive' ? 0 : taxResult.tax_amount);
+      const taxResult = calculateItemTax(tenantInfo, product, newSubtotal, customer, undefined, currentItem.quantity);
+      const newTotal = new Decimal(newSubtotal)
+        .plus(taxResult.tax_type === 'inclusive' ? 0 : taxResult.tax_amount)
+        .toDecimalPlaces(decimals, Decimal.ROUND_HALF_UP)
+        .toNumber();
       const at = now();
       const originalUnitPrice = currentItem.price_overridden
         ? Number(currentItem.original_unit_price ?? currentItem.unit_price)
@@ -7398,7 +7598,9 @@ router.patch(
           throw Object.assign(new Error('Quantity is unchanged'), { statusCode: 400 });
         }
 
-        const isPendingLine = oldItem.status === 'pending';
+        const isPendingLine =
+          oldItem.status === 'pending' ||
+          (deferUnreleased && oldItem.status === 'served' && !isKitchenItem(oldItem));
         const isStartedQuantityDecrease =
           hasQuantity && newQuantity < oldQuantity && !isPendingLine;
         const isStartedQuantityIncrease =
@@ -7428,12 +7630,8 @@ router.patch(
           }
           validateProductQuantity(product, newQuantity);
 
-          const addonPerUnitTotal = oldAddons.reduce(
-            (sum, addon) => sum + Number(addon.price || 0) * Number(addon.quantity || 1),
-            0,
-          );
           const unitPrice = Number(oldItem.unit_price);
-          const itemBaseTotal = (unitPrice + addonPerUnitTotal) * newQuantity;
+          const itemBaseTotal = lineSubtotal(unitPrice, newQuantity, oldAddons).toNumber();
           const itemDiscount = resolveEditedItemDiscountAmount(
             db,
             oldItem,
@@ -7444,9 +7642,9 @@ router.patch(
           );
           const itemSubtotal = Math.max(
             0,
-            Number((itemBaseTotal - itemDiscount).toFixed(decimals)),
+            new Decimal(itemBaseTotal).minus(itemDiscount).toDecimalPlaces(decimals, Decimal.ROUND_HALF_UP).toNumber(),
           );
-          const taxResult = calculateItemTax(tenantInfo, product, itemSubtotal, customer);
+          const taxResult = calculateItemTax(tenantInfo, product, itemSubtotal, customer, undefined, newQuantity);
           const itemTotal = new Decimal(itemSubtotal)
             .plus(taxResult.tax_type === 'inclusive' ? 0 : taxResult.tax_amount)
             .toDecimalPlaces(decimals, Decimal.ROUND_HALF_UP)
@@ -7537,6 +7735,7 @@ router.patch(
                 price: addon.price,
                 quantity: addon.quantity,
               })),
+              requires_kitchen: oldItem.requires_kitchen ?? null,
             };
           } else {
             newItem = { ...replacement };

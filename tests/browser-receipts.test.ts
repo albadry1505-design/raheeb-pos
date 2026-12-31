@@ -435,7 +435,7 @@ async function run() {
       language: 'ar',
       showTaxBreakdown: false,
     });
-    for (const label of ['المجموع الفرعي', 'إجمالي الضريبة', 'توصيل', 'المجموع الكلي']) {
+    for (const label of ['المجموع الفرعي', 'إجمالي الضريبة', 'دليفري', 'المجموع الكلي']) {
       assert(`Arabic receipt renders semantic label ${label}`, html.includes(label));
     }
     assert('Arabic receipt contains no unresolved label keys', !/receipt\.[A-Za-z]/.test(html));

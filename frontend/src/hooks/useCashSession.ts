@@ -58,7 +58,7 @@ export interface ShiftCloseResult {
 export interface CashSessionClosePreviewOrder {
   order_id: number;
   order_number: string;
-  bill_id: number;
+  bill_id: number | null;
   bill_number: string;
   status: string;
   payment_status: string;
@@ -66,6 +66,7 @@ export interface CashSessionClosePreviewOrder {
   balance: number;
   balance_cents: number;
   created_at: string;
+  has_bill?: boolean;
 }
 
 export interface CashSessionClosePreview {
@@ -75,6 +76,16 @@ export interface CashSessionClosePreview {
   unpaid_in_shift: {
     count?: number;
     bill_count?: number;
+    order_count?: number;
+    unbilled_order_count?: number;
+    pending_cents?: number;
+    sample?: CashSessionClosePreviewOrder[];
+  };
+  unpaid_carryover?: {
+    count?: number;
+    bill_count?: number;
+    order_count?: number;
+    unbilled_order_count?: number;
     pending_cents?: number;
     sample?: CashSessionClosePreviewOrder[];
   };
@@ -135,6 +146,7 @@ export function useCashSession() {
   const [countedInput, setCountedInput] = useState('');
   const [notesInput, setNotesInput] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [closedResult, setClosedResult] = useState<ShiftCloseResult | null>(null);
   const [printing, setPrinting] = useState(false);
@@ -230,6 +242,15 @@ export function useCashSession() {
     openSessions[0] ??
     null;
 
+  const previewSessionId = activeSession?.id ?? null;
+  const [syncedPreviewSessionId, setSyncedPreviewSessionId] = useState<number | null>(
+    previewSessionId,
+  );
+  if (syncedPreviewSessionId !== previewSessionId) {
+    setSyncedPreviewSessionId(previewSessionId);
+    setClosePreview(null);
+  }
+
   useEffect(() => {
     if (!closeModalOpen || !activeSession) return;
     let cancelled = false;
@@ -256,11 +277,13 @@ export function useCashSession() {
 
   /** Opens a shift with the entered float and refreshes the current state. */
   const openShift = async () => {
+    if (submittingRef.current) return;
     const floatCents = displayToCents(floatInput);
     if (floatCents === null) {
       setSubmitError(t('movementAmountRequired'));
       return;
     }
+    submittingRef.current = true;
     setSubmitting(true);
     setSubmitError(null);
     try {
@@ -275,6 +298,7 @@ export function useCashSession() {
         axios.isAxiosError(err) ? err.response?.data?.error || err.message : 'Open failed',
       );
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };
@@ -282,12 +306,13 @@ export function useCashSession() {
   /** Closes the open shift with the entered count, refreshes state, and
    *  retains the closure result for Z printing. */
   const closeShift = async () => {
-    if (!activeSession) return;
+    if (!activeSession || submittingRef.current) return;
     const countedCents = displayToCents(countedInput);
     if (countedCents === null) {
       setSubmitError(t('movementAmountRequired'));
       return;
     }
+    submittingRef.current = true;
     setSubmitting(true);
     setSubmitError(null);
     try {
@@ -316,6 +341,7 @@ export function useCashSession() {
         );
       }
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };

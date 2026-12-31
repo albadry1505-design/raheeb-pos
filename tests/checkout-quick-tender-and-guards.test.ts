@@ -8,6 +8,7 @@
 
 import assert from 'node:assert/strict';
 import path from 'node:path';
+import fs from 'node:fs';
 import { getCurrencyMinorUnitFactor, getCurrencyUnitAdapter } from '../main/countries';
 
 const ROOT = path.join(__dirname, '..');
@@ -540,6 +541,10 @@ function installCheckoutComponentMocks(
           { getState: () => cartState },
         ),
       };
+    }
+    if (request === '@/store/delivery-zones') {
+      const state = { zones: [], load: async () => {} };
+      return { useDeliveryZonesStore: (select: any) => select(state) };
     }
     if (request === '@/store/charges') {
       return {
@@ -3961,7 +3966,7 @@ async function testPaidBillCtaDisabledAndTableCheckoutHeaderStatus() {
     },
     {
       name: 'partially refunded terminal bill',
-      billOverrides: { payment_status: 'partially_refunded', balance: 10, paid_amount: 10 },
+      billOverrides: { payment_status: 'partially_refunded', balance: 0, paid_amount: 20 },
       expectedLabel: 'partiallyrefunded',
     },
     {
@@ -6746,6 +6751,173 @@ async function testAutoPrefillCashAndQuickReturnFlow() {
   console.log('  ✓ Auto-prefill cash & quick return after payment verified');
 }
 
+async function testCriticalRecoveryAndSubmissionTokenGuards() {
+  console.log('\n--- 19. Critical Recovery & Submission Token Guards ---');
+  await withAliases(async () => {
+    const posSource = fs.readFileSync(
+      path.resolve(ROOT, 'frontend/src/app/(dashboard)/pos/page.tsx'),
+      'utf8',
+    );
+    assert.ok(
+      posSource.includes('const releaseSubmissionTokens ='),
+      'pos/page.tsx defines releaseSubmissionTokens helper',
+    );
+    assert.ok(
+      posSource.includes('releaseSubmissionTokens(submissionToken, isSessionCurrent);'),
+      'handlePrepaidCheckout and handleQuickCashPay release tokens in finally',
+    );
+    assert.ok(
+      !posSource.includes('payments: [{ method: \'cash\', amount: null }]'),
+      'handleQuickCashPay no longer persists amount: null paymentFingerprint',
+    );
+    assert.ok(
+      posSource.includes('const paymentRequest: PrepaidPaymentRequest = {') &&
+        posSource.includes('`/bills/${committedBill.id}/payments`'),
+      'handleQuickCashPay posts explicit numeric paymentRequest to /payments',
+    );
+    assert.ok(
+      posSource.includes('parseLegacyQuickCashPaymentRequest'),
+      'legacy read-only quick-cash replay parser is wired for pre-fix attempts',
+    );
+    assert.ok(
+      posSource.includes('if (existingAttempt?.discount && !existingAttempt.bill)'),
+      'handleQuickCashPay preserves pending discount attempts instead of skipping discount',
+    );
+    assert.ok(
+      posSource.includes('priorPrepaidAttempt') &&
+        posSource.includes('fingerprintsMatchCartAttempt(priorPrepaidAttempt.cartFingerprint, cartFingerprint)'),
+      'handleSendToPayment checks priorPrepaidAttempt for cross-flow collisions',
+    );
+    assert.ok(
+      posSource.includes('fingerprintsMatchUnscheduled(storedFingerprint, unscheduledPostpaidOrderFingerprint)'),
+      'matchesStoredSchedule uses fingerprintsMatchUnscheduled for pay_on_delivery retries',
+    );
+
+    const modalSource = fs.readFileSync(
+      path.resolve(ROOT, 'frontend/src/components/pos/PrepaidCheckoutModal.tsx'),
+      'utf8',
+    );
+    assert.ok(
+      modalSource.includes('hasSavedPaymentRequest'),
+      'PrepaidCheckoutModal accepts hasSavedPaymentRequest for safe recovery replay',
+    );
+    assert.ok(
+      modalSource.includes('(Boolean(recovery?.statusChecked) && !canReplayRecovery)'),
+      'PrepaidCheckoutModal disables retry when statusChecked recovery has no replayable request',
+    );
+
+    const prevWin = (globalThis as any).window;
+    const hadWin = 'window' in globalThis;
+    const mockStorage = {
+      getItem: () => null,
+      setItem: () => {},
+      removeItem: () => {},
+    };
+    (globalThis as any).window = {
+      localStorage: mockStorage,
+      sessionStorage: mockStorage,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      location: { origin: 'http://localhost:3000', pathname: '/pos', search: '' },
+    };
+
+    const modalHarness = createHookHarness();
+    const { useCartStore } = require('../frontend/src/store/cart.ts');
+    useCartStore.setState({
+      items: [
+        {
+          id: 'item-rec',
+          product_id: 'p1',
+          product_name: 'Burger',
+          unit_price: 20,
+          quantity: 1,
+          addons: [],
+          product: { id: 'p1', name: 'Burger', price: 20, category_id: 'c1', tax_rate: 0 },
+        },
+      ],
+      orderType: 'takeaway',
+      customerId: null,
+      customer: null,
+      waivedChargeIds: new Set(),
+      optedInChargeIds: new Set(),
+    });
+    const prevApi = require('../frontend/src/lib/api.ts').default;
+    const origPost = prevApi.post;
+    const origGet = prevApi.get;
+    prevApi.post = async () => ({ data: { tax_amount: 0, total: 20, tax_breakdown: [] } });
+    prevApi.get = async () => ({ data: {} });
+    try {
+      const PrepaidCheckoutModal =
+        require('../frontend/src/components/pos/PrepaidCheckoutModal.tsx').default;
+      const onConfirmCalls: unknown[][] = [];
+      const baseProps = {
+        currency: 'USD',
+        orderCommitted: true,
+        discountCommitted: true,
+        recovery: {
+          message: 'Payment status unconfirmed',
+          statusChecked: true,
+          details: {
+            operation: 'payment.create',
+            stage: 'recovery',
+            outcome: 'unknown',
+            httpStatus: null,
+          },
+        },
+        onClose: () => {},
+        onConfirm: async (...args: unknown[]) => {
+          onConfirmCalls.push(args);
+        },
+      };
+
+      // Without lastSubmissionRef and without hasSavedPaymentRequest -> button is disabled
+      let tree = modalHarness.renderAndSettle(PrepaidCheckoutModal, {
+        ...baseProps,
+        hasSavedPaymentRequest: false,
+      });
+      let footer = collectElements(
+        tree,
+        (el) => el.props?.['data-checkout-zone'] === 'footer',
+      )[0];
+      let submitBtn = collectElements(footer, (el) => el.type === 'button')[0];
+      assert.equal(
+        submitBtn.props.disabled,
+        true,
+        'statusChecked recovery without saved request disables retry button',
+      );
+      submitBtn.props.onClick();
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(onConfirmCalls.length, 0, 'disabled recovery button does not call onConfirm');
+
+      // With hasSavedPaymentRequest = true -> button is enabled and replays saved request
+      tree = modalHarness.renderAndSettle(PrepaidCheckoutModal, {
+        ...baseProps,
+        hasSavedPaymentRequest: true,
+      });
+      footer = collectElements(
+        tree,
+        (el) => el.props?.['data-checkout-zone'] === 'footer',
+      )[0];
+      submitBtn = collectElements(footer, (el) => el.type === 'button')[0];
+      assert.equal(
+        submitBtn.props.disabled,
+        false,
+        'statusChecked recovery with hasSavedPaymentRequest enables retry button',
+      );
+      submitBtn.props.onClick();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(onConfirmCalls.length, 1, 'recovery replay calls onConfirm once');
+    } finally {
+      prevApi.post = origPost;
+      prevApi.get = origGet;
+      modalHarness.cleanupAll();
+      if (!hadWin) delete (globalThis as any).window;
+      else (globalThis as any).window = prevWin;
+    }
+  });
+  console.log('  ✓ Critical recovery & submission token guards verified');
+}
+
 async function run() {
   await testQuickTenderAndMinorMath();
   await testTouchNumberPadAndStationStructure();
@@ -6765,6 +6937,7 @@ async function run() {
   await testDiscountPinErrorAndStatusStripRecovery();
   await testTableCheckoutChildEscapeBusyGuards();
   await testAutoPrefillCashAndQuickReturnFlow();
+  await testCriticalRecoveryAndSubmissionTokenGuards();
   console.log('\n✅ All checkout quick-tender and guard tests passed.');
 }
 

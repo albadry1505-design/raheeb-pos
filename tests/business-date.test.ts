@@ -236,4 +236,34 @@ assert.deepEqual(
   'an unusable zone still falls back to UTC day bounds',
 );
 
+// DST spring-forward transitions must not oscillate in toUtc and must agree with businessDateForInstant.
+for (const [tz, date, startTime, expectedStartIso] of [
+  ['Asia/Beirut', '2026-03-29', '00:00', '2026-03-28T22:00:00.000Z'],
+  ['Asia/Beirut', '2026-03-29', '00:30', '2026-03-28T22:00:00.000Z'],
+  ['America/New_York', '2026-03-08', '02:30', '2026-03-08T07:00:00.000Z'],
+  ['Europe/London', '2026-03-29', '01:30', '2026-03-29T01:00:00.000Z'],
+] as const) {
+  const [startSql] = dayBoundsInTimezone(date, tz, startTime);
+  const startInstant = new Date(`${startSql.replace(' ', 'T')}Z`);
+  assert.equal(
+    startInstant.toISOString(),
+    expectedStartIso,
+    `${tz} ${date} ${startTime} anchors cleanly after DST gap`,
+  );
+  assert.equal(
+    businessDateForInstant({ instant: startInstant, timezone: tz, startTime }),
+    date,
+    `${tz} ${date} ${startTime}: start instant resolves to ${date}`,
+  );
+  const beforeStart = new Date(startInstant.getTime() - 1000);
+  const prevDate = new Date(Date.parse(`${date}T00:00:00Z`) - 86_400_000)
+    .toISOString()
+    .slice(0, 10);
+  assert.equal(
+    businessDateForInstant({ instant: beforeStart, timezone: tz, startTime }),
+    prevDate,
+    `${tz} ${date} ${startTime}: 1s before start resolves to ${prevDate}`,
+  );
+}
+
 console.log('Cached formatter parity tests passed');

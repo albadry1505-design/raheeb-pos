@@ -33,6 +33,7 @@ const { settingsRoutes } = require('../main/routes/settings');
 const { printerRoutes } = require('../main/routes/printers');
 
 const DELIVERY_CUSTOMER_NAME = 'Asha Kumar';
+const DELIVERY_CUSTOMER_PHONE = '+91 98765 43210';
 const DELIVERY_ADDRESS = 'Flat 4B, 123A-Anecacuilco 04330, Colonia Naucalpan';
 const OVER_CAP_ADDRESS = 'x'.repeat(400);
 const DELIVERY_NOTE = 'Gate code 4321, call on arrival';
@@ -69,6 +70,7 @@ test('delivery address: a delivery order persists the address the cashier typed'
       body: {
         type: 'delivery',
         delivery_customer_name: DELIVERY_CUSTOMER_NAME,
+        delivery_customer_phone: DELIVERY_CUSTOMER_PHONE,
         delivery_address: DELIVERY_ADDRESS,
         items: [{ product_id: 'product-1', quantity: 1 }],
       },
@@ -124,6 +126,7 @@ test('delivery address: an over-long address is refused at the boundary', async 
       body: {
         type: 'delivery',
         delivery_customer_name: DELIVERY_CUSTOMER_NAME,
+        delivery_customer_phone: DELIVERY_CUSTOMER_PHONE,
         delivery_address: OVER_CAP_ADDRESS,
         items: [{ product_id: 'product-1', quantity: 1 }],
       },
@@ -148,6 +151,7 @@ test('delivery address: an over-long address is refused at the boundary', async 
       body: {
         type: 'delivery',
         delivery_customer_name: DELIVERY_CUSTOMER_NAME,
+        delivery_customer_phone: DELIVERY_CUSTOMER_PHONE,
         delivery_address: { not: 'a string' },
         items: [{ product_id: 'product-1', quantity: 1 }],
       },
@@ -176,6 +180,7 @@ test('delivery address: it never reaches the cloud sync outbox', async () => {
       body: {
         type: 'delivery',
         delivery_customer_name: DELIVERY_CUSTOMER_NAME,
+        delivery_customer_phone: DELIVERY_CUSTOMER_PHONE,
         delivery_address: DELIVERY_ADDRESS,
         delivery_note: DELIVERY_NOTE,
         items: [{ product_id: 'product-1', quantity: 1 }],
@@ -197,6 +202,14 @@ test('delivery address: it never reaches the cloud sync outbox', async () => {
     assert.ok(
       !JSON.stringify(payload).includes(DELIVERY_CUSTOMER_NAME),
       'nor any fragment of the customer name',
+    );
+    assert.ok(
+      !('delivery_customer_phone' in payload),
+      'the delivery customer phone must not be in the payload that leaves the machine',
+    );
+    assert.ok(
+      !JSON.stringify(payload).includes('98765'),
+      'nor any fragment of the customer phone',
     );
     assert.ok(
       !('delivery_address' in payload),
@@ -236,6 +249,7 @@ test('delivery details: the expected method and courier note persist without rec
       body: {
         type: 'delivery',
         delivery_customer_name: DELIVERY_CUSTOMER_NAME,
+        delivery_customer_phone: DELIVERY_CUSTOMER_PHONE,
         items: [{ product_id: 'product-1', quantity: 1 }],
         ...details,
       },
@@ -376,6 +390,7 @@ test('delivery details: a custom method identity survives names that collide wit
       body: {
         type: 'delivery',
         delivery_customer_name: DELIVERY_CUSTOMER_NAME,
+        delivery_customer_phone: DELIVERY_CUSTOMER_PHONE,
         items: [{ product_id: 'product-1', quantity: 1 }],
         ...details,
       },
@@ -526,6 +541,7 @@ test('delivery details: an uncollectable method or an over-long note is refused 
         body: {
         type: 'delivery',
         delivery_customer_name: DELIVERY_CUSTOMER_NAME,
+        delivery_customer_phone: DELIVERY_CUSTOMER_PHONE,
         items: [{ product_id: 'product-1', quantity: 1 }],
         ...details,
       },
@@ -593,6 +609,7 @@ test('delivery details: the slip payment summary the browser paths fetch carries
       body: {
         type: 'delivery',
         delivery_customer_name: DELIVERY_CUSTOMER_NAME,
+        delivery_customer_phone: DELIVERY_CUSTOMER_PHONE,
         expected_payment_method: 'card',
         items: [{ product_id: 'product-1', quantity: 1 }],
       },

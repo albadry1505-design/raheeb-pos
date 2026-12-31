@@ -471,10 +471,12 @@ export function buildTaxBillBytes(
     alwaysForDeliveryOrders: deliveryShowCustomerPhoneAlways !== false,
     orderType: String(order?.type ?? ''),
   });
-  if (phoneVisible && order?.customer?.phone) {
+  const customerPhone =
+    (order?.type === 'delivery' ? order?.delivery_customer_phone : null) || order?.customer?.phone;
+  if (phoneVisible && customerPhone) {
     safePrinterText(
       enc,
-      `${labelFor('print.numberShort')}: ${maskPhoneOnReceipt(order.customer.phone)}`,
+      `${labelFor('print.numberShort')}: ${maskPhoneOnReceipt(customerPhone)}`,
       warnings,
       false,
       arabicShaping,

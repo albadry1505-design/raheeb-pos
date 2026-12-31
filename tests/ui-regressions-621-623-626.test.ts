@@ -656,7 +656,6 @@ async function run() {
       ['Dine in', 'true'],
       ['Takeaway', 'false'],
       ['Delivery', 'false'],
-      ['Online', 'false'],
     ] as const) {
       assert.match(
         cartMarkup,

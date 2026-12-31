@@ -408,8 +408,23 @@ async function run() {
       .all() as Array<{ id: number; entity_type: string }>;
     const rejectedTarget = queuedPartial.find((r) => r.entity_type === 'tables');
     assert.ok(rejectedTarget, 'Expected table mutation in outbox');
+    const lastSyncBeforePartial = (
+      db.prepare(`SELECT value FROM settings WHERE key = 'supabase_last_sync_at'`).get() as {
+        value: string;
+      }
+    ).value;
     mock.setRejectedOutboxIdsNext([rejectedTarget!.id]);
     await supabaseSync.syncNow();
+    const lastSyncAfterPartial = (
+      db.prepare(`SELECT value FROM settings WHERE key = 'supabase_last_sync_at'`).get() as {
+        value: string;
+      }
+    ).value;
+    assert.equal(
+      lastSyncAfterPartial,
+      lastSyncBeforePartial,
+      'supabase_last_sync_at must not advance when any row in batch is rejected',
+    );
     const afterPartial = db
       .prepare(`SELECT id, status, last_error FROM supabase_sync_outbox`)
       .all() as Array<{ id: number; status: string; last_error: string | null }>;
@@ -417,6 +432,95 @@ async function run() {
     assert.equal(afterPartial[0].id, rejectedTarget!.id);
     assert.equal(afterPartial[0].status, 'failed');
     assert.ok((afterPartial[0].last_error || '').includes('Rejected by cloud ingest validation'));
+
+    // 9. Destination change requires new token when enabled, clears old token when disabled,
+    //    and preserves existing token when destination is unchanged.
+    const sameDestStatus = supabaseSync.updateConfig({
+      enabled: true,
+      supabase_url: mock.baseUrl,
+      store_id: storeId,
+      sync_token: '   ',
+    });
+    assert.equal(sameDestStatus.has_token, true, 'Same destination with blank token keeps token');
+
+    const altStoreId = '22222222-2222-4222-8222-222222222222';
+    assert.throws(
+      () =>
+        supabaseSync.updateConfig({
+          enabled: true,
+          supabase_url: mock.baseUrl,
+          store_id: altStoreId,
+          sync_token: '',
+        }),
+      /Sync Token/i,
+      'Changing store_id with blank token while enabled must throw',
+    );
+    assert.throws(
+      () =>
+        supabaseSync.updateConfig({
+          enabled: true,
+          supabase_url: 'http://127.0.0.1:9',
+          store_id: storeId,
+        }),
+      /Sync Token/i,
+      'Changing supabase_url without token while enabled must throw',
+    );
+
+    const disabledChange = supabaseSync.updateConfig({
+      enabled: false,
+      supabase_url: mock.baseUrl,
+      store_id: altStoreId,
+      sync_token: '',
+    });
+    assert.equal(disabledChange.enabled, false);
+    assert.equal(disabledChange.has_token, false, 'Disabling on new destination clears old token');
+
+    // Re-enable on original destination with explicit token for mid-flight epoch test
+    supabaseSync.updateConfig({
+      enabled: true,
+      supabase_url: mock.baseUrl,
+      store_id: storeId,
+      sync_token: 'token-before-switch',
+    });
+    await supabaseSync.syncNow();
+    db.prepare(`UPDATE categories SET name = 'Midflight Cat', updated_at = ? WHERE id = 'cat-1'`).run(
+      now(),
+    );
+
+    const thirdStoreId = '33333333-3333-4333-8333-333333333333';
+    mock.setOnRequestHook(() => {
+      supabaseSync.updateConfig({
+        enabled: false,
+        supabase_url: mock.baseUrl,
+        store_id: thirdStoreId,
+        sync_token: 'token-after-switch',
+      });
+      db.prepare(`INSERT INTO supabase_sync_outbox (entity_type, entity_id, op, change_seq, status, created_at, updated_at)
+        VALUES ('categories', 'cat-1', 'upsert', 1, 'pending', ?, ?)`).run(now(), now());
+    });
+    await supabaseSync.syncNow().catch(() => {});
+    const afterMidflight = supabaseSync.getStatus();
+    assert.equal(afterMidflight.store_id, thirdStoreId);
+    assert.equal(
+      afterMidflight.last_sync_at,
+      null,
+      'Stale in-flight flush must not overwrite last_sync_at after destination change',
+    );
+    assert.equal(
+      afterMidflight.initial_backfill_done,
+      false,
+      'Stale in-flight flush must not mark initial_backfill_done after destination change',
+    );
+    assert.equal(
+      afterMidflight.last_error,
+      null,
+      'Stale in-flight flush must not record last_error after destination change',
+    );
+    assert.equal(
+      afterMidflight.pending_count,
+      1,
+      'Stale in-flight flush must not delete outbox rows queued after destination change',
+    );
 
     console.log('ALL SUPABASE SYNC TESTS PASSED');
   } finally {

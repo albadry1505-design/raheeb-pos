@@ -94,6 +94,7 @@ async function main() {
   console.log('='.repeat(68));
 
   const db = initTestDb();
+  seedSetting(db, 'billing_type', 'prepaid');
   seedSetting(db, 'country', 'US');
   seedSetting(db, 'currency', 'USD');
   seedSetting(db, 'timezone', 'UTC');
@@ -122,6 +123,7 @@ async function main() {
     '/api/reports': reportRoutes,
     '/api/supplies': supplyRoutes,
   });
+  require('./helpers/test-setup').seedOpenPos(db, ownerId);
   const { baseUrl, server } = await startServer(app);
 
   try {
@@ -333,6 +335,7 @@ async function main() {
         body: {
           type: 'delivery',
           delivery_customer_name: 'Audit Delivery Customer',
+          delivery_customer_phone: '01011112222',
           delivery_address: '123 Main St',
           delivery_charge: 5,
           items: [{ product_id: 'prod-soda', quantity: 2 }],
@@ -373,6 +376,7 @@ async function main() {
         body: {
           type: 'delivery',
           delivery_customer_name: 'Audit Delivery Customer',
+          delivery_customer_phone: '01011112222',
           delivery_address: '456 Oak Ave',
           delivery_charge: 5,
           items: [
@@ -476,6 +480,7 @@ async function main() {
       const custId = 'cust-rf-1';
       db.prepare(`INSERT INTO customers (id, name, phone, is_active, created_at, updated_at) VALUES (?, 'Cust', '+12025550101', 1, ?, ?)`).run(custId, now(), now());
       db.prepare(`UPDATE products SET stock_quantity = 10, cb_percent = NULL WHERE id = 'prod-burger'`).run();
+      db.prepare("UPDATE cash_sessions SET status = 'closed', closed_at = ? WHERE opened_by = ?").run(now(), ownerId);
       seedOpenCashSession(db, ownerId);
 
       // Split order 200 = A(100) + B(100), pay & refund B, then pay A -> A must still earn 10 points
@@ -904,6 +909,106 @@ async function main() {
       const agg2 = computeSessionAggregates(db, { id: s2, opening_float_cents: 0, opened_at: '2026-06-01 10:00:00' }, '2026-06-01 18:00:00');
       assertEqualOrThrow(agg2.cashSalesCents, 2500, '#28 computePeriodAggregates populates session cashSalesCents');
       console.log('  ✓ #28 overlapping legacy session tie-breaker and computePeriodAggregates session totals');
+    }
+
+    // Remaining audit report fixes: split 10.05/10.04, balance_changed/order_cancelled codes, reorder cart state
+    {
+      // 1) Split check with 10.05 subtotal and 10.04 fixed discount at 10% / 35% / 55%
+      const oSplit = await api(baseUrl, '/api/orders', {
+        method: 'POST',
+        headers: ownerAuth,
+        body: {
+          type: 'dine_in',
+          table_id: 'tbl-rf-2',
+          items: [{ product_id: 'prod-frac', quantity: 1 }],
+        },
+      });
+      assertEqualOrThrow(oSplit.status, 201, 'split 10.05 order created');
+      const splitOrderId = oSplit.data.order.id;
+      const splitItemId = oSplit.data.order.items[0].id;
+      db.prepare(`UPDATE order_items SET tax_amount = 0, tax_type = 'exempt', total = 10.05, tax_snapshot = NULL, tax_breakdown = '[]' WHERE id = ?`).run(splitItemId);
+      db.prepare(`UPDATE orders SET subtotal = 10.05, discount_amount = 10.04, discount_type = 'amount', discount_value = 10.04, tax_amount = 0, total = 0.01, tax_snapshot = NULL, tax_breakdown = '[]' WHERE id = ?`).run(splitOrderId);
+      const bSplit = await api(baseUrl, '/api/bills/generate', {
+        method: 'POST',
+        headers: ownerAuth,
+        body: { order_id: splitOrderId },
+      });
+      assertEqualOrThrow(bSplit.status, 201, 'split 10.05 bill generated');
+      const bSplitId = bSplit.data.bill.id;
+      db.prepare(`UPDATE bills SET subtotal = 10.05, discount_amount = 10.04, tax_amount = 0, total = 0.01, balance = 0.01, tax_snapshot = NULL, tax_breakdown = '[]' WHERE id = ?`).run(bSplitId);
+      const splitEdge = await api(baseUrl, `/api/bills/${bSplitId}/split-check`, {
+        method: 'POST',
+        headers: ownerAuth,
+        body: {
+          checks: [
+            { label: 'A', items: [{ order_item_id: splitItemId, quantity: 0.1 }] },
+            { label: 'B', items: [{ order_item_id: splitItemId, quantity: 0.35 }] },
+            { label: 'C', items: [{ order_item_id: splitItemId, quantity: 0.55 }] },
+          ],
+        },
+      });
+      assertEqualOrThrow(splitEdge.status, 201, 'split 10.05/10.04 returns 201');
+      const childTotals = splitEdge.data.bills.map((b: any) => Number(b.total));
+      const childSumCents = childTotals.reduce((sum: number, v: number) => sum + Math.round(v * 100), 0);
+      assertEqualOrThrow(childSumCents, 1, 'split 10.05/10.04 child totals sum to exactly 0.01');
+      assertOrThrow(childTotals.every((v: number) => v >= 0), 'split 10.05/10.04 no negative child totals');
+
+      // 2) balance_changed and order_cancelled display_code survive backend + frontend classification
+      const { classifyOrderRequestFailure } = require('../frontend/src/lib/order-attempt');
+      const oBal = await api(baseUrl, '/api/orders', {
+        method: 'POST',
+        headers: ownerAuth,
+        body: { type: 'takeaway', items: [{ product_id: 'prod-burger', quantity: 1 }] },
+      });
+      assertEqualOrThrow(oBal.status, 201, 'balance_changed order created');
+      const bBal = await api(baseUrl, '/api/bills/generate', {
+        method: 'POST',
+        headers: ownerAuth,
+        body: { order_id: oBal.data.order.id },
+      });
+      assertEqualOrThrow(bBal.status, 201, 'balance_changed bill generated');
+      const stalePay = await api(baseUrl, `/api/bills/${bBal.data.bill.id}/payment`, {
+        method: 'POST',
+        headers: ownerAuth,
+        body: { method: 'cash', expected_balance: 50 },
+      });
+      assertEqualOrThrow(stalePay.status, 409, 'stale expected_balance returns 409');
+      assertEqualOrThrow(stalePay.data?.display_code, 'balance_changed', 'backend emits balance_changed display_code');
+      const classifiedStale = classifyOrderRequestFailure(
+        { response: { status: stalePay.status, data: stalePay.data } },
+        { operation: 'payment.create', correlationId: stalePay.data.correlation_id },
+      );
+      assertEqualOrThrow(classifiedStale.displayCode, 'balance_changed', 'frontend preserves balance_changed displayCode');
+
+      const cancelBal = await api(baseUrl, `/api/orders/${oBal.data.order.id}/status`, {
+        method: 'PATCH',
+        headers: ownerAuth,
+        body: { status: 'cancelled', reason: 'test', override_pin: '9999', approver_id: managerId },
+      });
+      assertEqualOrThrow(cancelBal.status, 200, 'order cancelled for display_code check');
+      const cancelPay = await api(baseUrl, `/api/bills/${bBal.data.bill.id}/payment`, {
+        method: 'POST',
+        headers: ownerAuth,
+        body: { method: 'cash' },
+      });
+      assertEqualOrThrow(cancelPay.status, 409, 'cancelled order payment returns 409');
+      assertEqualOrThrow(cancelPay.data?.display_code, 'order_cancelled', 'backend emits order_cancelled display_code');
+      const classifiedCancel = classifyOrderRequestFailure(
+        { response: { status: cancelPay.status, data: cancelPay.data } },
+        { operation: 'payment.create', correlationId: cancelPay.data.correlation_id },
+      );
+      assertEqualOrThrow(classifiedCancel.displayCode, 'order_cancelled', 'frontend preserves order_cancelled displayCode');
+
+      // 3) Cart reorder flow preserves auto-fill updates when switching customers
+      useCartStore.getState().clearCart();
+      useCartStore.getState().setCustomer({ id: 'c1', name: 'Ali', phone: '01000000001' } as any);
+      useCartStore.getState().setOrderType('delivery');
+      assertEqualOrThrow(useCartStore.getState().deliveryCustomerName, 'Ali', 'auto-fills first customer name');
+      assertEqualOrThrow(useCartStore.getState().manualDeliveryName, false, 'auto-filled name is not marked manual');
+      useCartStore.getState().setCustomer({ id: 'c2', name: 'Sara', phone: '01000000002' } as any);
+      assertEqualOrThrow(useCartStore.getState().deliveryCustomerName, 'Sara', 'switching customer updates auto-filled name');
+      assertEqualOrThrow(useCartStore.getState().deliveryCustomerPhone, '01000000002', 'switching customer updates auto-filled phone');
+      console.log('  ✓ split 10.05/10.04, balance_changed/order_cancelled codes, and delivery auto-fill switch');
     }
 
     console.log('\n✅ All 26 audit report fix regressions & #4/#7 invariant checks passed!');

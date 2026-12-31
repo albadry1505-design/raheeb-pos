@@ -1,6 +1,6 @@
 import Decimal from 'decimal.js';
 
-import { isTerminalItemStatus } from '../../shared/order-item-status';
+import { isExcludedFromBillReceipt, isTerminalItemStatus } from '../../shared/order-item-status';
 
 export interface DisplayTaxComponent {
   title: string;
@@ -249,7 +249,43 @@ export function resolveTaxComponents(document: TaxDocument): DisplayTaxComponent
     }
   }
 
-  const activeItems = document.items?.filter((item) => !isTerminalItemStatus(item.status));
+  const nonTerminalItems = document.items?.filter((item) => !isTerminalItemStatus(item.status));
+  const receiptItems = document.items?.filter((item) => !isExcludedFromBillReceipt(item.status));
+  const sumItemTaxComponents = (items: Array<TaxSource & { status?: string | null }>): Decimal => {
+    let total = new Decimal(0);
+    for (const item of items) {
+      const snap = flattenSnapshots(item.tax_snapshot);
+      const list = snap.present ? snap.components : flattenLegacyBreakdown(item.tax_breakdown);
+      for (const component of list) total = total.plus(component.amount);
+    }
+    return total;
+  };
+  const docChargeSnapshot = flattenSnapshots(document.tax_snapshot, true);
+  const docChargeTotal = docChargeSnapshot.present
+    ? docChargeSnapshot.components.reduce((sum, component) => sum.plus(component.amount), new Decimal(0))
+    : new Decimal(0);
+  const docTotalForItems = decimalOrNull(document.tax_amount);
+  const itemTargetForRefundCheck = docTotalForItems ? docTotalForItems.minus(docChargeTotal) : null;
+  let activeItems = nonTerminalItems;
+  if (
+    nonTerminalItems &&
+    receiptItems &&
+    receiptItems.length > nonTerminalItems.length &&
+    itemTargetForRefundCheck !== null &&
+    itemTargetForRefundCheck.gt(0)
+  ) {
+    const nonTerminalSum = sumItemTaxComponents(nonTerminalItems);
+    const receiptSum = sumItemTaxComponents(receiptItems);
+    if (
+      nonTerminalSum.lt(itemTargetForRefundCheck) &&
+      itemTargetForRefundCheck
+        .minus(receiptSum)
+        .abs()
+        .lt(itemTargetForRefundCheck.minus(nonTerminalSum).abs())
+    ) {
+      activeItems = receiptItems;
+    }
+  }
 
   if (activeItems && activeItems.length > 0) {
     const components: DecimalTaxComponent[] = [];
@@ -265,27 +301,46 @@ export function resolveTaxComponents(document: TaxDocument): DisplayTaxComponent
       if (snapshot.present) itemSnapshotComponents.push(...snapshot.components);
     }
     if (hasItemTaxEvidence) {
-      const chargeSnapshot = flattenSnapshots(document.tax_snapshot, true);
+      const chargeSnapshot = docChargeSnapshot;
       if (!hasSnapshotEvidence && !chargeSnapshot.present) {
         const documentLegacy = flattenLegacyBreakdown(document.tax_breakdown);
         if (documentLegacy.length > 0) return mergeComponents(documentLegacy);
       }
+      const needsResidualAgainstTarget = (representedTotal: Decimal, target: Decimal | null) =>
+        !target ||
+        (!target.isZero() &&
+          (target.isNegative()
+            ? representedTotal.comparedTo(target) > 0
+            : representedTotal.comparedTo(target) < 0));
       if (chargeSnapshot.present) {
         const chargeComponents = mergeComponents(chargeSnapshot.components);
         const chargeTotal = chargeComponents.reduce(
           (sum, component) => sum.plus(component.amount),
           new Decimal(0),
         );
+        const itemSum = components.reduce(
+          (sum, component) => sum.plus(component.amount),
+          new Decimal(0),
+        );
         const documentTotal = decimalOrNull(document.tax_amount);
-        const itemTarget = documentTotal ? documentTotal.minus(chargeTotal).toString() : undefined;
+        const docResiduals = needsResidualAgainstTarget(itemSum.plus(chargeTotal), documentTotal)
+          ? documentLegacyComponents(document, [
+              ...itemSnapshotComponents,
+              ...chargeSnapshot.components,
+            ])
+          : [];
+        const residualTotal = docResiduals.reduce(
+          (sum, component) => sum.plus(component.amount),
+          new Decimal(0),
+        );
+        const itemTarget = documentTotal
+          ? documentTotal.minus(chargeTotal).minus(residualTotal).toString()
+          : undefined;
         return mergeComponents(
           [
             ...reconcileTotal(mergeComponents(components), itemTarget),
             ...chargeComponents,
-            ...documentLegacyComponents(document, [
-              ...itemSnapshotComponents,
-              ...chargeSnapshot.components,
-            ]),
+            ...docResiduals,
           ].map((component) => ({
             title: component.title,
             rate: component.rate === null ? null : new Decimal(component.rate).toString(),
@@ -293,9 +348,14 @@ export function resolveTaxComponents(document: TaxDocument): DisplayTaxComponent
           })),
         );
       }
-      const legacyItems = legacyItemComponents(document);
+      const legacyItems = legacyItemComponents({ ...document, items: activeItems });
+      const representedTotal = components.reduce(
+        (sum, component) => sum.plus(component.amount),
+        new Decimal(0),
+      );
       const documentResidual =
         hasSnapshotEvidence &&
+        needsResidualAgainstTarget(representedTotal, decimalOrNull(document.tax_amount)) &&
         ((document.tax_amount !== undefined && document.tax_amount !== null) ||
           legacyItems.length > 0)
           ? documentLegacyComponents(document, itemSnapshotComponents)

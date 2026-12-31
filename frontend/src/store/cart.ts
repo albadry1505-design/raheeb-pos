@@ -20,6 +20,9 @@ interface CartState {
   guestCount: number;
   deliveryMode: DeliveryMode;
   deliveryCustomerName: string;
+  deliveryCustomerPhone: string;
+  manualDeliveryName: boolean;
+  manualDeliveryPhone: boolean;
   deliveryCourierName: string;
   deliveryAddress: string;
   deliveryZoneId: string | null;
@@ -74,6 +77,7 @@ interface CartState {
   setGuestCount: (count: number) => void;
   setDeliveryMode: (mode: DeliveryMode) => void;
   setDeliveryCustomerName: (name: string) => void;
+  setDeliveryCustomerPhone: (phone: string) => void;
   setDeliveryCourierName: (name: string) => void;
   setDeliveryAddress: (address: string) => void;
   setDeliveryZoneId: (zoneId: string | null) => void;
@@ -106,6 +110,9 @@ export const useCartStore = create<CartState>((set, get) => ({
   guestCount: 1,
   deliveryMode: 'private',
   deliveryCustomerName: '',
+  deliveryCustomerPhone: '',
+  manualDeliveryName: false,
+  manualDeliveryPhone: false,
   deliveryCourierName: '',
   deliveryAddress: '',
   deliveryZoneId: null,
@@ -301,6 +308,9 @@ export const useCartStore = create<CartState>((set, get) => ({
       orderType: 'dine_in',
       deliveryMode: 'private',
       deliveryCustomerName: '',
+      deliveryCustomerPhone: '',
+      manualDeliveryName: false,
+      manualDeliveryPhone: false,
       deliveryCourierName: '',
       deliveryAddress: '',
       deliveryZoneId: null,
@@ -344,11 +354,17 @@ export const useCartStore = create<CartState>((set, get) => ({
   setOrderType: (type) =>
     set((state) => ({
       orderType: type,
+      manualDeliveryName: type === 'delivery' && state.manualDeliveryName,
+      manualDeliveryPhone: type === 'delivery' && state.manualDeliveryPhone,
       deliveryMode: type !== 'delivery' ? 'private' : state.deliveryMode,
       deliveryCustomerName:
         type !== 'delivery'
           ? ''
           : state.deliveryCustomerName || state.customer?.name || '',
+      deliveryCustomerPhone:
+        type !== 'delivery'
+          ? ''
+          : state.deliveryCustomerPhone || state.customer?.phone || '',
       deliveryCourierName: type !== 'delivery' ? '' : state.deliveryCourierName,
       deliveryAddress: type !== 'delivery' ? '' : state.deliveryAddress,
       deliveryZoneId: type !== 'delivery' ? null : state.deliveryZoneId,
@@ -371,10 +387,11 @@ export const useCartStore = create<CartState>((set, get) => ({
       customer,
       customerId: customer?.id ?? null,
       customerSource: customer ? 'explicit' : null,
-      ...(state.orderType === 'delivery' &&
-      customer?.name &&
-      !state.deliveryCustomerName.trim()
-        ? { deliveryCustomerName: customer.name }
+      ...(state.orderType === 'delivery' && !state.manualDeliveryName
+        ? { deliveryCustomerName: customer?.name ?? '' }
+        : {}),
+      ...(state.orderType === 'delivery' && !state.manualDeliveryPhone
+        ? { deliveryCustomerPhone: customer?.phone ?? '' }
         : {}),
     })),
   setReservationCustomer: (customer) =>
@@ -384,12 +401,9 @@ export const useCartStore = create<CartState>((set, get) => ({
       customerSource: customer ? 'reservation' : null,
     }),
   setGuestCount: (count) => set({ guestCount: count }),
-  setDeliveryMode: (mode) =>
-    set((state) => ({
-      deliveryMode: mode,
-      deliveryCourierName: mode === 'external' ? state.deliveryCourierName : '',
-    })),
-  setDeliveryCustomerName: (name) => set({ deliveryCustomerName: name }),
+  setDeliveryMode: (mode) => set({ deliveryMode: mode }),
+  setDeliveryCustomerName: (name) => set({ deliveryCustomerName: name, manualDeliveryName: Boolean(name.trim()) }),
+  setDeliveryCustomerPhone: (phone) => set({ deliveryCustomerPhone: phone, manualDeliveryPhone: Boolean(phone.trim()) }),
   setDeliveryCourierName: (name) => set({ deliveryCourierName: name }),
   setDeliveryAddress: (address) => set({ deliveryAddress: address }),
   setDeliveryZoneId: (zoneId) => set({ deliveryZoneId: zoneId }),

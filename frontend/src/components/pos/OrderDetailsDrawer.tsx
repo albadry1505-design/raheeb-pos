@@ -7,6 +7,7 @@ import {
   MapPin,
   Minus,
   Package,
+  Phone,
   Plus,
   StickyNote,
   Truck,
@@ -39,6 +40,8 @@ interface OrderDetailsDrawerProps {
   scheduleErrorMessage: string | null;
   deliveryCustomerNameError?: boolean;
   onClearDeliveryCustomerNameError?: () => void;
+  deliveryCustomerPhoneError?: boolean;
+  onClearDeliveryCustomerPhoneError?: () => void;
   deliveryCourierNameError?: boolean;
   onClearDeliveryCourierNameError?: () => void;
   customPaymentMethods: CustomPaymentMethod[];
@@ -60,6 +63,8 @@ export function OrderDetailsDrawer({
   scheduleErrorMessage,
   deliveryCustomerNameError = false,
   onClearDeliveryCustomerNameError,
+  deliveryCustomerPhoneError = false,
+  onClearDeliveryCustomerPhoneError,
   deliveryCourierNameError = false,
   onClearDeliveryCourierNameError,
   customPaymentMethods,
@@ -239,43 +244,113 @@ export function OrderDetailsDrawer({
                 )}
               </div>
 
-              {cart.deliveryMode === 'external' && (
-                <div className="space-y-1.5">
-                  <label
-                    htmlFor="pos-delivery-courier-name-drawer-input"
-                    className="inline-flex items-center gap-1.5 text-xs font-medium text-foreground"
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="pos-delivery-customer-phone-drawer-input"
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-foreground"
+                >
+                  <Phone size={14} className="shrink-0 text-muted-foreground" />
+                  <span>{t('deliveryCustomerPhone')}</span>
+                  <span aria-hidden="true" className="text-red-500">
+                    *
+                  </span>
+                </label>
+                <input
+                  id="pos-delivery-customer-phone-drawer-input"
+                  data-testid="pos-delivery-customer-phone-input"
+                  type="tel"
+                  inputMode="tel"
+                  dir="auto"
+                  required
+                  aria-required="true"
+                  aria-invalid={
+                    deliveryCustomerPhoneError && !cart.deliveryCustomerPhone.trim()
+                      ? 'true'
+                      : undefined
+                  }
+                  maxLength={30}
+                  value={cart.deliveryCustomerPhone}
+                  onChange={(e) => {
+                    cart.setDeliveryCustomerPhone(e.target.value.slice(0, 30));
+                    if (e.target.value.trim()) onClearDeliveryCustomerPhoneError?.();
+                  }}
+                  placeholder={t('deliveryCustomerPhonePlaceholder')}
+                  className={`w-full min-h-10 px-3 py-2 text-sm border bg-card rounded-lg focus:ring-2 focus:ring-brand focus:border-brand outline-none ${
+                    deliveryCustomerPhoneError && !cart.deliveryCustomerPhone.trim()
+                      ? 'border-red-500 ring-1 ring-red-500/30'
+                      : 'border-border'
+                  }`}
+                />
+                {deliveryCustomerPhoneError && !cart.deliveryCustomerPhone.trim() && (
+                  <p
+                    role="alert"
+                    data-testid="pos-delivery-customer-phone-error"
+                    className="text-xs text-red-600 dark:text-red-400 font-medium leading-snug"
                   >
-                    <Bike size={14} className="shrink-0 text-muted-foreground" />
-                    <span>{t('deliveryCourierName')}</span>
+                    {t('deliveryCustomerPhoneRequired')}
+                  </p>
+                )}
+                {cart.customer &&
+                  ((cart.deliveryCustomerName.trim() &&
+                    cart.customer.name?.trim() &&
+                    cart.deliveryCustomerName.trim() !== cart.customer.name.trim()) ||
+                    (cart.deliveryCustomerPhone.trim() &&
+                      cart.customer.phone?.trim() &&
+                      cart.deliveryCustomerPhone.trim() !== cart.customer.phone.trim())) && (
+                    <p
+                      role="status"
+                      data-testid="pos-delivery-recipient-mismatch-warning"
+                      className="text-xs text-amber-700 dark:text-amber-400 font-medium leading-snug"
+                    >
+                      {t('deliveryRecipientMismatchWarning', { name: cart.customer.name })}
+                    </p>
+                  )}
+              </div>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="pos-delivery-courier-name-drawer-input"
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-foreground"
+                >
+                  <Bike size={14} className="shrink-0 text-muted-foreground" />
+                  <span>{t('deliveryCourierName')}</span>
+                  {cart.deliveryMode === 'external' && (
                     <span aria-hidden="true" className="text-red-500">
                       *
                     </span>
-                  </label>
-                  <input
-                    id="pos-delivery-courier-name-drawer-input"
-                    data-testid="pos-delivery-courier-name-input"
-                    type="text"
-                    required
-                    aria-required="true"
-                    aria-invalid={
-                      deliveryCourierNameError && !cart.deliveryCourierName.trim()
-                        ? 'true'
-                        : undefined
-                    }
-                    maxLength={100}
-                    value={cart.deliveryCourierName}
-                    onChange={(e) => {
-                      cart.setDeliveryCourierName(e.target.value.slice(0, 100));
-                      if (e.target.value.trim()) onClearDeliveryCourierNameError?.();
-                    }}
-                    placeholder={t('deliveryCourierNamePlaceholder')}
-                    className={`w-full min-h-10 px-3 py-2 text-sm border bg-card rounded-lg focus:ring-2 focus:ring-brand focus:border-brand outline-none ${
-                      deliveryCourierNameError && !cart.deliveryCourierName.trim()
-                        ? 'border-red-500 ring-1 ring-red-500/30'
-                        : 'border-border'
-                    }`}
-                  />
-                  {deliveryCourierNameError && !cart.deliveryCourierName.trim() && (
+                  )}
+                </label>
+                <input
+                  id="pos-delivery-courier-name-drawer-input"
+                  data-testid="pos-delivery-courier-name-input"
+                  type="text"
+                  required={cart.deliveryMode === 'external'}
+                  aria-required={cart.deliveryMode === 'external' ? 'true' : undefined}
+                  aria-invalid={
+                    cart.deliveryMode === 'external' &&
+                    deliveryCourierNameError &&
+                    !cart.deliveryCourierName.trim()
+                      ? 'true'
+                      : undefined
+                  }
+                  maxLength={100}
+                  value={cart.deliveryCourierName}
+                  onChange={(e) => {
+                    cart.setDeliveryCourierName(e.target.value.slice(0, 100));
+                    if (e.target.value.trim()) onClearDeliveryCourierNameError?.();
+                  }}
+                  placeholder={t('deliveryCourierNamePlaceholder')}
+                  className={`w-full min-h-10 px-3 py-2 text-sm border bg-card rounded-lg focus:ring-2 focus:ring-brand focus:border-brand outline-none ${
+                    cart.deliveryMode === 'external' &&
+                    deliveryCourierNameError &&
+                    !cart.deliveryCourierName.trim()
+                      ? 'border-red-500 ring-1 ring-red-500/30'
+                      : 'border-border'
+                  }`}
+                />
+                {cart.deliveryMode === 'external' &&
+                  deliveryCourierNameError &&
+                  !cart.deliveryCourierName.trim() && (
                     <p
                       role="alert"
                       data-testid="pos-delivery-courier-name-error"
@@ -284,8 +359,7 @@ export function OrderDetailsDrawer({
                       {t('deliveryCourierNameRequired')}
                     </p>
                   )}
-                </div>
-              )}
+              </div>
 
               <div className="space-y-1.5">
                 <label
@@ -394,6 +468,12 @@ export function OrderDetailsDrawer({
                     </button>
                   )}
                 </div>
+                <p
+                  data-testid="pos-expected-payment-hint"
+                  className="text-[11px] leading-snug text-muted-foreground"
+                >
+                  {t('expectedPaymentSlipOnlyHint')}
+                </p>
               </div>
 
               <div className="space-y-1.5">

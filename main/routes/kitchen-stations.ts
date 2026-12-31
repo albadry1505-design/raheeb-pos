@@ -74,6 +74,14 @@ function removeCategoriesFromOtherStations(
     const remainingCategoryIds = normalizedAssignedIds.filter(
       (categoryId) => !claimedIds.has(categoryId),
     );
+    if (remainingCategoryIds.length === 0) {
+      throw Object.assign(
+        new Error(
+          `Cannot move the last category away from station "${station.name}". Assign another category to it or deactivate it first.`,
+        ),
+        { statusCode: 409 },
+      );
+    }
     update.run(JSON.stringify(remainingCategoryIds), now(), station.id);
     movedFrom.push({
       station_id: station.id,
@@ -82,6 +90,12 @@ function removeCategoriesFromOtherStations(
     });
   }
   return movedFrom;
+}
+
+function hasAssignedTables(db: ReturnType<typeof getDatabase>, stationId: string): boolean {
+  return Boolean(
+    db.prepare('SELECT 1 FROM tables WHERE kitchen_station_id = ? LIMIT 1').get(stationId),
+  );
 }
 
 router.get('/', requirePermission('kitchen.stations.manage'), (req: Request, res: Response) => {
@@ -193,6 +207,9 @@ router.post('/', requirePermission('kitchen.stations.manage'), (req: Request, re
     const station = db.prepare('SELECT * FROM kitchen_stations WHERE id = ?').get(id);
     res.status(201).json({ kitchenStation: station, reassignedFrom });
   } catch (error: any) {
+    if (error?.statusCode) {
+      return res.status(error.statusCode).json({ error: error.message });
+    }
     res.locals.postHogError = error;
     console.error('[API] Internal error:', error);
     res.status(500).json({ error: 'Internal server error' });
@@ -245,6 +262,12 @@ router.put('/:id', requirePermission('kitchen.stations.manage'), (req: Request, 
         return res.status(400).json({ error: 'printer_id does not match an existing printer' });
     }
 
+    const normalizedIsActive =
+      is_active === undefined
+        ? undefined
+        : is_active === false || is_active === 0 || is_active === '0'
+          ? 0
+          : 1;
     const fields: Record<string, unknown> = {
       name,
       description,
@@ -255,7 +278,7 @@ router.put('/:id', requirePermission('kitchen.stations.manage'), (req: Request, 
       printer_port: printer_port !== undefined ? printer_port || 9100 : undefined,
       printer_name,
       sort_order,
-      is_active,
+      is_active: normalizedIsActive,
     };
 
     const sets: string[] = [];
@@ -270,6 +293,11 @@ router.put('/:id', requirePermission('kitchen.stations.manage'), (req: Request, 
     params.push(now(), req.params.id);
 
     const updateStation = db.transaction(() => {
+      if (normalizedIsActive === 0 && hasAssignedTables(db, String(req.params.id))) {
+        throw Object.assign(new Error('Cannot deactivate station with assigned tables'), {
+          statusCode: 400,
+        });
+      }
       const reassignedFrom = normalizedCategoryIds
         ? removeCategoriesFromOtherStations(db, normalizedCategoryIds, String(req.params.id))
         : [];
@@ -281,6 +309,9 @@ router.put('/:id', requirePermission('kitchen.stations.manage'), (req: Request, 
     const updated = db.prepare('SELECT * FROM kitchen_stations WHERE id = ?').get(req.params.id);
     res.json({ kitchenStation: updated, reassignedFrom });
   } catch (error: any) {
+    if (error?.statusCode) {
+      return res.status(error.statusCode).json({ error: error.message });
+    }
     res.locals.postHogError = error;
     console.error('[API] Internal error:', error);
     res.status(500).json({ error: 'Internal server error' });
@@ -374,10 +405,7 @@ router.delete(
         return res.status(404).json({ error: 'Kitchen station not found' });
       }
 
-      const assignedTables = db
-        .prepare('SELECT * FROM tables WHERE kitchen_station_id = ?')
-        .all(req.params.id);
-      if (assignedTables.length > 0) {
+      if (hasAssignedTables(db, String(req.params.id))) {
         return res.status(400).json({ error: 'Cannot delete station with assigned tables' });
       }
 

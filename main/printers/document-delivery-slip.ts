@@ -87,6 +87,8 @@ export interface DeliverySlipOrderRow {
   readonly type?: unknown;
   /** Customer name entered for this delivery; absent on pre-column orders. */
   readonly delivery_customer_name?: unknown;
+  /** Customer phone entered for this delivery; absent on pre-column orders. */
+  readonly delivery_customer_phone?: unknown;
   /** Address confirmed for this delivery; absent on every pre-column order. */
   readonly delivery_address?: unknown;
   /** Order-level note. Item-level instructions arrive on DeliverySlipItemRow. */
@@ -199,7 +201,10 @@ export function buildDeliverySlipPrintData(
       ).trim(),
       // The delivery override, or the receipt setting when it is off: both
       // documents then agree about the same merchant choice.
-      phone: options.showCustomerPhone === false ? '' : String(contact?.phone ?? '').trim(),
+      phone:
+        options.showCustomerPhone === false
+          ? ''
+          : String(contact?.phone || order?.delivery_customer_phone || '').trim(),
       address,
       addressSource,
       addressTruncatedChars: truncatedChars,

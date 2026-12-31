@@ -87,6 +87,7 @@ async function main() {
     '/api/customers': customerRoutes,
     '/api/settings': settingsRoutes,
   });
+  require('./helpers/test-setup').seedOpenPos(db, ownerId);
   const { baseUrl, server } = await startServer(app);
 
   // Freeze the clock so business-day fixtures can't flake near a real day boundary.
@@ -234,6 +235,7 @@ async function main() {
     );
 
     // Backdated 1 year old order with an open cash session attaches to the current open session
+    db.prepare("UPDATE cash_sessions SET status = 'closed', closed_at = ? WHERE opened_by = ?").run(now(), ownerId);
     const sessionInsert = db
       .prepare(
         "INSERT INTO cash_sessions (opened_by, opened_by_name, opened_at, opening_float_cents, status) VALUES (?, 'Test Owner', '2025-06-15 08:00:00', 10000, 'open')",
@@ -570,6 +572,16 @@ async function main() {
       completedItemRefund.status,
       201,
       'a completed item is refundable once the order is past the in-progress window',
+    );
+    const refundAdjRow = db
+      .prepare(
+        "SELECT requires_kitchen FROM order_items WHERE order_id = ? AND status = 'void_adjustment'",
+      )
+      .get(itemBill.order.id) as { requires_kitchen: number } | undefined;
+    assertEqual(
+      refundAdjRow?.requires_kitchen,
+      0,
+      'refund void_adjustment row is explicitly marked requires_kitchen = 0',
     );
 
     // ── Store-credit refund ─────────────────────────────────────────────────

@@ -23,7 +23,7 @@ import {
 import { TRUSTED_TAX_PACK_SIGNING_PUBLIC_KEY } from '../tax-packs/trusted-signing-key';
 import { asyncHandler } from '../middleware/async-handler';
 import { getHttpRequestSignal } from '../shutdown';
-import { getCurrencyFractionDigits } from '../countries';
+import { getCurrencyFractionDigits, getCurrencyMinorUnitFactor } from '../countries';
 
 const router = Router();
 const BUNDLED_PACKS_BY_ID = new Map(BUNDLED_COUNTRY_PACKS.map((pack) => [pack.id, pack]));
@@ -1395,10 +1395,13 @@ function buildManualPack(body: any, country: string, currency: string): CountryP
     taxRounding: {
       scope: 'line',
       method: 'half_up',
-      decimalPlaces: 2,
+      decimalPlaces: getCurrencyFractionDigits(currency),
       remainderAllocation: 'largest_remainder',
     },
-    payableRounding: { increment: '0.01', method: 'half_up' },
+    payableRounding: {
+      increment: new Decimal(1).div(getCurrencyMinorUnitFactor(currency)).toString(),
+      method: 'half_up',
+    },
   };
 }
 

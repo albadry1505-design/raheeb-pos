@@ -111,9 +111,16 @@ function timezoneOffsetMilliseconds(instant: Date, timezone: string): number {
     hourCycle: 'h23',
   }).formatToParts(instant);
   const get = (type: string) => Number(parts.find((part) => part.type === type)?.value);
+  const hour = get('hour');
   return (
-    Date.UTC(get('year'), get('month') - 1, get('day'), get('hour'), get('minute'), get('second')) -
-    instant.getTime()
+    Date.UTC(
+      get('year'),
+      get('month') - 1,
+      get('day'),
+      hour === 24 ? 0 : hour,
+      get('minute'),
+      get('second'),
+    ) - instant.getTime()
   );
 }
 
@@ -124,15 +131,39 @@ function dayStartInstants(date: string, timezone: string, startTime: string): [D
   const startHour = Math.floor(offsetMinutes / 60);
   const startMinute = offsetMinutes % 60;
   try {
-    // The zone offset at the candidate instant is the one that maps a local wall
-    // time onto an instant, so re-read it until it stops moving. A single pass
-    // lands on the wrong instant either side of a transition.
+    // Collect unique offsets across +/-24h to avoid oscillating around DST jumps.
+    // Prefer the earliest exact wall-clock match (fall-back repeat); on a spring-
+    // forward gap, anchor at the first instant after the transition.
     const toUtc = (localWallTime: number): Date => {
-      let instant = new Date(localWallTime);
-      for (let attempt = 0; attempt < 3; attempt++) {
-        instant = new Date(localWallTime - timezoneOffsetMilliseconds(instant, timezone));
+      const hourMs = 3600_000;
+      const sampleOffsets = new Set<number>();
+      for (const deltaHours of [-24, -12, -6, -2, -1, 0, 1, 2, 6, 12, 24]) {
+        sampleOffsets.add(
+          timezoneOffsetMilliseconds(new Date(localWallTime + deltaHours * hourMs), timezone),
+        );
       }
-      return instant;
+      const candidates = Array.from(sampleOffsets, (offset) => localWallTime - offset).sort(
+        (a, b) => a - b,
+      );
+      for (const candidateMs of candidates) {
+        const candidate = new Date(candidateMs);
+        if (candidateMs + timezoneOffsetMilliseconds(candidate, timezone) === localWallTime) {
+          return candidate;
+        }
+      }
+      const offsets = Array.from(sampleOffsets);
+      let lo = localWallTime - Math.max(...offsets) - hourMs;
+      let hi = localWallTime - Math.min(...offsets) + hourMs;
+      while (hi - lo > 1000) {
+        const mid = Math.floor((lo + hi) / 2000) * 1000;
+        const midLocal = mid + timezoneOffsetMilliseconds(new Date(mid), timezone);
+        if (midLocal < localWallTime) {
+          lo = mid;
+        } else {
+          hi = mid;
+        }
+      }
+      return new Date(hi);
     };
     return [
       toUtc(Date.UTC(y, m - 1, d, startHour, startMinute)),

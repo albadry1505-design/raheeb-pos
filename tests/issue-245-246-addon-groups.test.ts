@@ -168,6 +168,66 @@ async function main() {
     });
     assertEqual(res.status, 400, 'bulk group edit rejects foreign or unknown child ids');
 
+    res = await api(baseUrl, '/api/addon-groups/group-246', {
+      method: 'PUT',
+      headers: authHeader,
+      body: {
+        addons: [
+          { id: 'addon-246-keep', name: 'First Copy', price: 6, is_active: true },
+          { id: 'addon-246-keep', name: 'Duplicate Copy', price: 9, is_active: true },
+        ],
+      },
+    });
+    assertEqual(res.status, 400, 'bulk group edit rejects duplicate addon ids');
+    const afterDup = db
+      .prepare('SELECT name, price FROM addons WHERE id = ?')
+      .get('addon-246-keep') as any;
+    assertEqual(afterDup.name, 'New Name', 'rejected duplicate id leaves existing addon unchanged');
+    assertEqual(afterDup.price, 6, 'rejected duplicate id leaves existing addon price unchanged');
+
+    res = await api(baseUrl, '/api/addon-groups', {
+      method: 'POST',
+      headers: authHeader,
+      body: {
+        name: 'Required Zero Bounds',
+        is_required: true,
+        min_selection: 0,
+        max_selection: 0,
+        addons: [{ name: 'Only Option', price: 1, is_active: true }],
+      },
+    });
+    assertEqual(res.status, 400, 'required group with min_selection 0 and max_selection 0 is rejected');
+
+    res = await api(baseUrl, '/api/addon-groups', {
+      method: 'POST',
+      headers: authHeader,
+      body: {
+        name: 'Required Effective Min',
+        is_required: true,
+        min_selection: 0,
+        max_selection: 1,
+        addons: [{ name: 'Single Required Option', price: 2, is_active: true }],
+      },
+    });
+    assertEqual(res.status, 201, 'required group with min_selection 0 and max_selection 1 is accepted');
+    const reqEffGroupId = res.data.addon_group.id;
+    const reqEffAddon = db
+      .prepare('SELECT id FROM addons WHERE addon_group_id = ?')
+      .get(reqEffGroupId) as any;
+    res = await api(baseUrl, `/api/addon-groups/${reqEffGroupId}/addons/${reqEffAddon.id}`, {
+      method: 'DELETE',
+      headers: authHeader,
+    });
+    assertEqual(
+      res.status,
+      400,
+      'deleting last active addon in required group with min_selection 0 is blocked',
+    );
+    const reqEffAfterDelete = db
+      .prepare('SELECT is_active FROM addons WHERE id = ?')
+      .get(reqEffAddon.id) as any;
+    assertEqual(reqEffAfterDelete.is_active, 1, 'blocked delete keeps the last active addon active');
+
     console.log('\n─── Inactive group child policy ───');
     db.prepare('UPDATE addon_groups SET is_active = 0 WHERE id = ?').run('group-246');
     res = await api(baseUrl, '/api/addon-groups/group-246/addons', {

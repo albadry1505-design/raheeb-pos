@@ -24,8 +24,16 @@ const DELAYED_DELIVERY_THRESHOLD_MS = 60_000;
 const MAX_TELEGRAM_MESSAGE_CHARS = 4096;
 const MAX_DISPLAYED_ITEMS = 15;
 
-function isPermanentRowTelegramError(httpStatus: number | undefined): boolean {
-  return httpStatus === 400 || httpStatus === 413 || httpStatus === 414 || httpStatus === 422;
+const RECOVERABLE_TELEGRAM_400_RE =
+  /chat not found|bot was blocked|bot was kicked|have no rights|need administrator rights|group chat was upgraded|user is deactivated/i;
+
+function isPermanentRowTelegramError(
+  httpStatus: number | undefined,
+  description?: string,
+): boolean {
+  if (httpStatus === 413 || httpStatus === 414 || httpStatus === 422) return true;
+  if (httpStatus !== 400) return false;
+  return !RECOVERABLE_TELEGRAM_400_RE.test(String(description ?? ''));
 }
 
 function truncateRawText(value: string, maxLen: number): string {
@@ -682,7 +690,7 @@ export class TelegramAlertsService {
               const httpStatus = (error as { httpStatus?: number })?.httpStatus;
               const retryAfterSec = (error as { retryAfterSec?: number })?.retryAfterSec;
               const errMsg = sanitizeTelegramError(error);
-              const permanent = isPermanentRowTelegramError(httpStatus);
+              const permanent = isPermanentRowTelegramError(httpStatus, errMsg);
               if (!this.shutdownRequested) {
                 const markedDead = this.markRowFailed(db, row, errMsg, {
                   retryAfterSec,

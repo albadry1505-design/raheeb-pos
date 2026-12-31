@@ -161,6 +161,39 @@ async function main() {
     assertEqual(result.tax_type, 'inclusive', 'the previously-dangling product override resolves and calculates tax without throwing');
     assert(result.tax_amount > 0, 'a nonzero tax amount is computed against the remapped category');
     console.log('   ✓ calculateItemTax succeeds against the remapped override instead of throwing "resolved unknown tax category"');
+
+    console.log('\n6. Manual config derives currency decimal places and payable rounding increment (KWD 3dp, JPY 0dp)');
+    for (const [currency, country, expectedDecimals, expectedIncrement] of [
+      ['KWD', 'KW', 3, '0.001'],
+      ['JPY', 'JP', 0, '1'],
+    ] as const) {
+      db.prepare("INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('country', ?, datetime('now'))").run(country);
+      db.prepare("INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('currency', ?, datetime('now'))").run(currency);
+      const res = await api(baseUrl, '/api/tax-packs/manual-config', {
+        method: 'POST',
+        headers: owner.authHeader,
+        body: {
+          override: true,
+          inclusive: false,
+          categories: [
+            { tempId: 'standard', label: 'Standard', components: [{ label: 'Tax', type: 'percent', value: '5' }] },
+          ],
+          defaultProductCategoryTempId: 'standard',
+          packagingCategoryTempId: 'standard',
+          deliveryCategoryTempId: 'standard',
+          serviceChargeCategoryTempId: 'standard',
+        },
+      });
+      assertEqual(res.status, 200, `${currency} manual config succeeds`);
+      const versionRow = db.prepare(`
+        SELECT pack_json FROM country_pack_versions
+        WHERE pack_id = ?
+        ORDER BY rowid DESC LIMIT 1
+      `).get(res.data.pack_id) as { pack_json: string };
+      const parsedPack = JSON.parse(versionRow.pack_json);
+      assertEqual(parsedPack.taxRounding.decimalPlaces, expectedDecimals, `${currency} manual pack stores decimalPlaces=${expectedDecimals}`);
+      assertEqual(parsedPack.payableRounding.increment, expectedIncrement, `${currency} manual pack stores payableRounding.increment=${expectedIncrement}`);
+    }
   } finally {
     server.close();
     closeDatabase();
